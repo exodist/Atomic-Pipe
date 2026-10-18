@@ -15,6 +15,7 @@
     - Turning compress_large_only off also turns off the compression it switched on.
     - A reader decompresses flagged messages even without compression configured, when Compress::Zstd is installed.
     - Rewrite the Performance documentation: its large compression speedups came mostly from the quadratic reader.
+    - Fix unresolved internal POD links.
 
 0.032     2026-06-09 23:53:57-07:00 America/Los_Angeles
 

@@ -1642,8 +1642,8 @@ demand.
 =item keep_compressed => $bool
 
 When set together with C<compression>, reads expose the on-wire compressed
-bytes alongside the decompressed payload. See L</read_message> and
-L</get_line_burst_or_data> for the exact return-shape changes. Has no effect
+bytes alongside the decompressed payload. See L<< read_message|/"$msg = $p->read_message" >> and
+L<< get_line_burst_or_data|/"($type, $data) = $r->get_line_burst_or_data()" >> for the exact return-shape changes. Has no effect
 without C<compression>.
 
 Under L</compress_large_only> only messages that were actually compressed
@@ -1737,7 +1737,7 @@ still be configured on both ends.
 
 =item *
 
-Bursts (L</write_burst>) are never compressed in this mode, and the reader
+Bursts (L<< write_burst|/"$undef_or_true = $p->write_burst($data)" >>) are never compressed in this mode, and the reader
 does not try to decompress them.
 
 =item *
@@ -1754,8 +1754,8 @@ format, so it stays compatible with older versions.
 
 Custom Zstd dictionaries can dramatically reduce frame size for small,
 repetitive payloads. Either form (bytes or file) may be supplied at
-construction or via L</set_compression_dictionary> /
-L</set_compression_dictionary_file>.
+construction or via L<< set_compression_dictionary|/"$p->set_compression_dictionary($bytes)" >> /
+L<< set_compression_dictionary_file|/"$p->set_compression_dictionary_file($path)" >>.
 
 B<Caveat:> raw zstd dictionaries do not embed a dict-ID. As a result a
 B<mismatched> peer dictionary will silently decode to garbage rather than
@@ -1794,7 +1794,7 @@ quadratic, especially in mixed-data mode. Compression shrank the stream and so
 hid most of it, which is why older versions of this documentation reported
 compression as up to ~1000x faster. That advice no longer applies.
 
-The kernel pipe buffer size (see L</resize>) has little effect on throughput.
+The kernel pipe buffer size (see L<< resize|/"$p->resize($bytes)" >>) has little effect on throughput.
 
 =head3 Benchmark: streaming JSON objects
 
