@@ -8,6 +8,13 @@
     - Multi-byte burst_prefix / burst_postfix now work across reads and as the message terminator.
     - A non-blocking reader waiting on the rest of a burst returns empty instead of spinning.
     - A blocking read_message() with a small read_size no longer returns undef partway through the stream.
+    - New compress_large_only option: compress only messages too big for one atomic part, and only when that shrinks them; it turns on zstd by itself.
+    - New compression_threshold option to change that cut-off (default: one atomic part, 4080 bytes on Linux).
+    - compress_large_only uses a new flag in the message header; mixing versions on the two ends is not supported (an older reader stalls or hangs).
+    - Bursts are not compressed under compress_large_only, and keep_compressed only reports messages that were sent compressed.
+    - Turning compress_large_only off also turns off the compression it switched on.
+    - A reader decompresses flagged messages even without compression configured, when Compress::Zstd is installed.
+    - Rewrite the Performance documentation: its large compression speedups came mostly from the quadratic reader.
 
 0.032     2026-06-09 23:53:57-07:00 America/Los_Angeles
 
