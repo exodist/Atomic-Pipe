@@ -400,6 +400,10 @@ subtest fifo_set_compression_after_open => sub {
     require POSIX;
     POSIX::mkfifo($fifo, 0600) or plan skip_all => "mkfifo failed: $!";
 
+    # Open the reader before forking: on Cygwin a reader and a writer opening
+    # the fifo at the same moment can fail with EBUSY.
+    my $r = Atomic::Pipe->read_fifo($fifo);
+
     my $pid = fork;
     die "fork failed: $!" unless defined $pid;
     if (!$pid) {
@@ -409,7 +413,6 @@ subtest fifo_set_compression_after_open => sub {
         exit 0;
     }
 
-    my $r = Atomic::Pipe->read_fifo($fifo);
     $r->set_compression('zstd');
     is($r->read_message, "fifo-msg", 'roundtrip via fifo with set_compression');
 
