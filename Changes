@@ -1,5 +1,7 @@
 {{$NEXT}}
 
+0.033     2026-10-18 11:15:32-07:00 America/Los_Angeles
+
     - Fix quadratic reads in get_line_burst_or_data(): the reader no longer pulls the whole pipe into memory or copies the rest of the buffer per burst (100 MB mixed-mode stream: ~0.3 MB/s -> ~530 MB/s).
     - Fix quadratic reassembly of multi-part messages (~6x faster on 1.6 MB messages).
     - Take message parts that are already fully buffered in one step (about 1.3x-1.6x faster reads).
