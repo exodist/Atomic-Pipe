@@ -18,6 +18,22 @@ see `~/projects/Agents/AGENTS.md` under "What earns a place in `RULINGS.md`".
 
 ---
 
+## 2026-12-06 — Compression is removed
+
+**Ruling: Atomic::Pipe has no compression. Constructors croak on the old
+compression options and point to compressing the data yourself and sending
+it with `write_message()`. The removed methods are gone with no stubs.**
+
+The constructor croak is now the generic unknown-option croak, see
+"Constructors reject unknown options".
+
+Measured on the current code, compression never made a local pipe faster.
+Its one benefit, letting writers finish a batch without waiting for a slow
+reader, works the same when the caller compresses. The owner owns every
+consumer, and none used it.
+
+Revisit if: a consumer needs transparent compression back.
+
 ## 2026-12-06 — IPC-Manager may break, DBIx-QuickORM may not
 
 **Ruling: IPC-Manager is deprecated. Changes may break it, and no complexity

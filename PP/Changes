@@ -1,5 +1,6 @@
 {{$NEXT}}
 
+    - Remove zstd compression, so compress large payloads yourself and send them with write_message().
     - Require perl 5.14.
 
 0.033     2026-10-18 11:15:32-07:00 America/Los_Angeles

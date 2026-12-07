@@ -220,101 +220,6 @@ sub fill_buffer {
             return 0;
         }
     }
-
-    return 0;
-}
-
-# Must forward %params: callers rely on eof_invalid to turn a truncated
-# message at EOF into an exception instead of a clean-looking EOF.
-sub _get_from_buffer  { my $self = shift; $self->_from_buffer(@_, remove => 1) }
-sub _peek_from_buffer { shift->_from_buffer(@_) }
-
-sub _from_buffer {
-    my $self = shift;
-    my ($size, %params) = @_;
-
-    unless ($self->{+IN_BUFFER_SIZE} && $self->{+IN_BUFFER_SIZE} >= $size) {
-        # Keep reading while reads return data: with a read_size smaller than
-        # what is needed, one read is not enough, and a blocking caller would
-        # otherwise get undef (which looks like EOF) in the middle of a
-        # message. fill_buffer returns 0 at EOF and when a non-blocking read
-        # finds nothing, which ends the loop.
-        1 while ($self->{+IN_BUFFER_SIZE} // 0) < $size && $self->fill_buffer;
-        unless($self->{+IN_BUFFER_SIZE} >= $size) {
-            return unless $params{eof_invalid} && $self->{+EOF};
-            $self->throw_invalid($params{eof_invalid});
-        }
-    }
-
-    my $out;
-
-    if ($params{remove}) {
-        $self->{+IN_BUFFER_SIZE} -= $size;
-        $out = substr($self->{+IN_BUFFER}, 0, $size, '');
-    }
-    else {
-        $out = substr($self->{+IN_BUFFER}, 0, $size);
-    }
-
-    return $out;
-}
-
-sub _has_dict {
-    return defined($_[0]->{+COMPRESSION_DICTIONARY})
-        || defined($_[0]->{+COMPRESSION_DICTIONARY_FILE});
-}
-
-# NOTE: raw zstd dictionaries do not embed a dict-ID, so a mismatched peer
-# dict will silently decode to garbage rather than fail. Both ends must agree
-# on byte-identical dictionary content.
-sub _build_cdict {
-    my $self = shift;
-    my $level = $self->{+COMPRESSION_LEVEL} // 3;
-    require Compress::Zstd::CompressionDictionary;
-    if (defined(my $path = $self->{+COMPRESSION_DICTIONARY_FILE})) {
-        return Compress::Zstd::CompressionDictionary->new_from_file($path, $level);
-    }
-    return Compress::Zstd::CompressionDictionary->new($self->{+COMPRESSION_DICTIONARY}, $level);
-}
-
-sub _build_ddict {
-    my $self = shift;
-    require Compress::Zstd::DecompressionDictionary;
-    if (defined(my $path = $self->{+COMPRESSION_DICTIONARY_FILE})) {
-        return Compress::Zstd::DecompressionDictionary->new_from_file($path);
-    }
-    return Compress::Zstd::DecompressionDictionary->new($self->{+COMPRESSION_DICTIONARY});
-}
-
-sub _compress {
-    my ($self, $data) = @_;
-    if ($self->_has_dict) {
-        require Compress::Zstd::CompressionContext;
-        my $ctx   = $self->{_compression_ctx}   //= Compress::Zstd::CompressionContext->new;
-        my $cdict = $self->{_compression_cdict} //= $self->_build_cdict;
-        return $ctx->compress_using_dict($data, $cdict);
-    }
-    return Compress::Zstd::compress($data, $self->{+COMPRESSION_LEVEL} // 3);
-}
-
-sub _decompress {
-    my ($self, $data) = @_;
-    my $out;
-    if ($self->_has_dict) {
-        require Compress::Zstd::DecompressionContext;
-        my $ctx   = $self->{_decompression_ctx}   //= Compress::Zstd::DecompressionContext->new;
-        my $ddict = $self->{_decompression_ddict} //= $self->_build_ddict;
-        $out = $ctx->decompress_using_dict($data, $ddict);
-    }
-    else {
-        # A reader without compression configured can still receive messages
-        # flagged as compressed by a compress_large_only writer.
-        $self->throw_invalid("Received a compressed message but Compress::Zstd is not installed")
-            unless eval { require Compress::Zstd; 1 };
-        $out = Compress::Zstd::decompress($data);
-    }
-    $self->throw_invalid("zstd decompression failed") unless defined $out;
-    return $out;
 }
 
 sub eof {
@@ -359,43 +264,19 @@ my %MODE_TO_DIR = (
     '>&'  => WH(),
     '>&=' => WH(),
 );
-sub _mode_to_dir {
-    my $self = shift;
-    my ($mode) = @_;
-    return $MODE_TO_DIR{$mode};
-}
 
-# compress_large_only (or a compression_threshold) turns compression on when
-# no algorithm was given.
-sub _implied_compression {
-    my ($class, $params) = @_;
-    return $params->{+COMPRESSION} if defined $params->{+COMPRESSION};
-    return 'zstd' if $params->{+COMPRESS_LARGE_ONLY} || defined $params->{+COMPRESSION_THRESHOLD};
-    return undef;
-}
+# Options the constructors accept.
+my %PARAMS = map { $_ => 1 } qw/mixed_data_mode partial_timeout read_blocking read_size use_io_select write_blocking/;
 
 sub _check_params {
-    my ($class, %params) = @_;
-    croak "IO::Select is not installed, cannot enable use_io_select"
-        if $params{+USE_IO_SELECT} && !HAVE_IO_SELECT;
+    my ($class, $params) = @_;
 
-    $params{+COMPRESSION} = $class->_implied_compression(\%params);
-
-    if (defined(my $algo = $params{+COMPRESSION})) {
-        croak "Unknown compression algorithm '$algo'" unless $algo eq 'zstd';
-        croak "compression => 'zstd' requires Compress::Zstd"
-            unless eval { require Compress::Zstd; 1 };
+    for my $key (sort keys %$params) {
+        croak "Unknown option '$key'. Valid options: " . join(', ', sort keys %PARAMS) unless $PARAMS{$key};
     }
 
-    croak "compression_dictionary and compression_dictionary_file are mutually exclusive"
-        if defined($params{+COMPRESSION_DICTIONARY}) && defined($params{+COMPRESSION_DICTIONARY_FILE});
-
-    croak "compression_dictionary requires compression to be enabled"
-        if (defined($params{+COMPRESSION_DICTIONARY}) || defined($params{+COMPRESSION_DICTIONARY_FILE}))
-            && !defined($params{+COMPRESSION});
-
-    croak "compression_threshold must be a non-negative integer"
-        if defined($params{+COMPRESSION_THRESHOLD}) && $params{+COMPRESSION_THRESHOLD} !~ m/^\d+$/;
+    croak "IO::Select is not installed, cannot enable use_io_select"
+        if $params->{+USE_IO_SELECT} && !HAVE_IO_SELECT;
 }
 
 sub read_fifo {
@@ -465,13 +346,9 @@ sub _new_from_params {
     my ($class, $params, @handles) = @_;
 
     my $mixed = delete $params->{mixed_data_mode};
-
-    # Remember when compression was switched on only because of
-    # compress_large_only, so turning that off can switch it back off.
-    unless (defined $params->{+COMPRESSION}) {
-        my $algo = $class->_implied_compression($params);
-        @{$params}{+COMPRESSION, '_compression_implied'} = ($algo, 1) if defined $algo;
-    }
+    my $rb    = delete $params->{+READ_BLOCKING};
+    my $wb    = delete $params->{+WRITE_BLOCKING};
+    my $pt    = delete $params->{+PARTIAL_TIMEOUT};
 
     my $self = bless({%$params, @handles}, $class);
     $self->set_mixed_data_mode() if $mixed;
@@ -599,73 +476,6 @@ sub set_keep_compressed {
     my ($self, $val) = @_;
     $self->{+KEEP_COMPRESSED} = $val ? 1 : 0;
     return;
-}
-
-sub set_compress_large_only {
-    my ($self, $val, $threshold) = @_;
-
-    unless ($val) {
-        delete $self->{+COMPRESS_LARGE_ONLY};
-        delete $self->{+COMPRESSION_THRESHOLD};
-
-        # Undo what turning it on did: if compression was only on because of
-        # compress_large_only, switch it off; an explicit setting stays.
-        $self->set_compression(undef) if $self->{_compression_implied};
-        return;
-    }
-
-    croak "compression_threshold must be a non-negative integer"
-        if defined($threshold) && $threshold !~ m/^\d+$/;
-
-    # Turn compression on if it is not already (croaks without Compress::Zstd).
-    unless (defined $self->{+COMPRESSION}) {
-        $self->set_compression('zstd');
-        $self->{_compression_implied} = 1;
-    }
-
-    $self->{+COMPRESS_LARGE_ONLY} = 1;
-    if (defined $threshold) { $self->{+COMPRESSION_THRESHOLD} = $threshold }
-    else                    { delete $self->{+COMPRESSION_THRESHOLD} }
-
-    return;
-}
-
-# Messages longer than this are compressed under compress_large_only. The
-# default is the largest payload that fits in one atomic part, so only messages
-# that would otherwise be split are compressed.
-sub _large_threshold {
-    my $self = shift;
-    return $self->{+COMPRESSION_THRESHOLD} // ($self->{+ADJUSTED_DSIZE} // $self->_adjusted_dsize);
-}
-
-# Bursts and legacy (unflagged) messages are compressed iff compression is on
-# and compress_large_only is not.
-sub _compress_all {
-    my $self = shift;
-    return 0 unless $self->{+COMPRESSION};
-    return 0 if $self->{+COMPRESS_LARGE_ONLY} || defined $self->{+COMPRESSION_THRESHOLD};
-    return 1;
-}
-
-# Length of the longest suffix of $buf that is a proper prefix of $delim: the
-# bytes that may be the start of a delimiter split across reads. Anything else
-# can be handed on right away.
-sub _partial_suffix {
-    my ($buf, $delim) = @_;
-    for my $k (reverse 1 .. min(length($delim) - 1, length($buf))) {
-        return $k if substr($buf, -$k) eq substr($delim, 0, $k);
-    }
-    return 0;
-}
-
-sub _mixed_message_result {
-    my ($self, $message, $flagged) = @_;
-
-    return (message => $message) unless $flagged || $self->_compress_all;
-
-    my $decompressed = $self->_decompress($message);
-    return (message => $decompressed, compressed => $message) if $self->{+KEEP_COMPRESSED};
-    return (message => $decompressed);
 }
 
 sub get_line_burst_or_data {
@@ -1296,20 +1106,12 @@ sub read_message {
 
     return unless defined $id;
 
-    return $out unless $flagged || $self->_compress_all;
-
-    if ($params{debug}) {
-        my $compressed = $out->{message};
-        $out->{message} = $self->_decompress($compressed);
-        $out->{compressed} = $compressed if $self->{+KEEP_COMPRESSED};
-        return $out;
+    if ($flags && $flags & SIZE_UTF8_FLAG) {
+        if ($params{debug}) { $self->_mark_utf8($out->{message}) }
+        else                 { $self->_mark_utf8($out) }
     }
 
-    my $compressed   = $out;
-    my $decompressed = $self->_decompress($compressed);
-
-    return ($decompressed, $compressed) if $self->{+KEEP_COMPRESSED} && wantarray;
-    return $decompressed;
+    return $out;
 }
 
 sub _extract_message {
