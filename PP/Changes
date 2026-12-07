@@ -1,5 +1,7 @@
 {{$NEXT}}
 
+    - Require perl 5.14.
+
 0.033     2026-10-18 11:15:32-07:00 America/Los_Angeles
 
     - Fix quadratic reads in get_line_burst_or_data(): the reader no longer pulls the whole pipe into memory or copies the rest of the buffer per burst (100 MB mixed-mode stream: ~0.3 MB/s -> ~530 MB/s).

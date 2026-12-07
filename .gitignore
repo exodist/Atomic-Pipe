@@ -13,8 +13,9 @@ Build
 _build
 cover_db/
 MYMETA.*
-/Atomic-Pipe*/
-/.build
+/PP/Atomic-Pipe-*/
+/XS/Atomic-Pipe-XS-*/
+.build/
 TODO
 t2_lib
 POD_TEMPLATE.POD
@@ -31,3 +32,9 @@ coverage.json
 .claude/
 worktrees/
 AI_DOCS/
+/XS/XS.c
+*.o
+*.bs
+
+# Agent working state
+/PROSE_DECISIONS.md
