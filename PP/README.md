@@ -415,6 +415,15 @@ before deciding.
 
     Get the maximum number of bytes for an atomic write to a pipe.
 
+- $name = Atomic::Pipe->BACKEND
+
+    Returns `'XS'` when the optional [Atomic::Pipe::XS](https://metacpan.org/pod/Atomic%3A%3APipe%3A%3AXS) backend is in use, and
+    `'PP'` otherwise. When it is installed, the XS backend replaces
+    `write_message()`, `write_burst()`, `flush()`, `read_message()`, and
+    `get_line_burst_or_data()` with faster versions. It is never used on Windows.
+    Set the `ATOMIC_PIPE_NO_XS` environment variable to a true value before
+    loading Atomic::Pipe to use the pure-Perl code anyway.
+
 - $bool = Atomic::Pipe->HAVE\_IO\_SELECT
 
     True if [IO::Select](https://metacpan.org/pod/IO%3A%3ASelect) is available on this system. When available, it is used by

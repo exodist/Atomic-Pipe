@@ -48,6 +48,62 @@ messages are about 5-8% slower. Bursts, lines, plain mode and XS showed no measu
 Revisit if: a false frame is reported in practice, or the pure-Perl cost
 matters to a consumer.
 
+## 2026-12-21 — GNU/Hurd writers wait a fixed timer tick, without SO_SNDBUF
+
+**Ruling: on GNU/Hurd a blocking writer whose `send(MSG_DONTWAIT)` gets
+EAGAIN sleeps 1 ms and retries. No backoff, no `SO_SNDBUF` change.
+`t/linear_scaling.t` skips on Hurd, and POD note 7 documents the wait.**
+
+Hurd rounds the sleep up to one ~20 ms tick, and a pipe holds 16 KB, so a
+writer that outruns its reader is about 8x slower than the old blocking write
+(which was fast but not atomic). Measured on the lab guest, one writer, 1 KB
+messages, 16 MB:
+
+| Writer | Idle | CPU loaded |
+|---|---|---|
+| Old blocking write (not atomic) | 2.1 s | 2.0 s |
+| Fixed 1 ms sleep (chosen) | 16 s | 27 s |
+| Fixed sleep + `SO_SNDBUF` 1 MB | 1.86 s | 2.36 s |
+
+Rejected:
+
+- `select()` for writability: Hurd reports a pipe writable when less than one
+  part fits, so the writer spins. 16 MB did not finish in 120 s.
+- Immediate retry, or a burst of retries before sleeping: each `send()` is an
+  RPC to the pipe server and starves the reader on one CPU, so it gains
+  nothing.
+- Backoff: the tick is already the smallest wait available.
+- `SO_SNDBUF` (raise the pipe's write limit to 1 MB, about 6 lines of code in
+  each backend): changes buffering for every writer on the pipe without the
+  caller asking, for a speed need no Hurd user has reported.
+
+Revisit if: a Hurd user reports slow writes. `SO_SNDBUF` is the measured fix.
+With it, the `linear_scaling.t` skip can probably go.
+
+## 2026-12-21 — Named FIFOs with several writers stay non-atomic on GNU/Hurd
+
+**Ruling: on GNU/Hurd, Atomic::Pipe writes to a named FIFO with `write()`
+instead of `send()`, because the FIFO rejects `send()`. Several writers to one
+FIFO can mix when it is nearly full. POD note 7 documents this and
+`t/stress_fifo.t` skips on Hurd.**
+
+The known consumer is yath, through IPC::Shepherd. It has one or two writers
+per pipe, and it uses unnamed or inherited pipes, which are atomic on Hurd. A
+parent that must write into a sheep's stream uses IPC::Shepherd's
+`channel => 1`, an inherited pipe, not a named channel. See IPC-Shepherd's
+`AI_DOCS/2026-12-21-yath-pipe-model.md`.
+
+Revisit if: a named FIFO with several writers is needed on Hurd. Planned fix:
+
+1. Check on the Hurd lab guest that the FIFO server keeps an O_NONBLOCK write
+   of PIPE_BUF bytes or fewer all-or-nothing.
+2. Have `write_fifo()` open the FIFO a second time with O_WRONLY|O_NONBLOCK.
+   This is a separate open file description, so the caller's handle and its
+   dups stay blocking.
+3. Send frames through that handle. On EAGAIN, sleep 1 ms and retry.
+4. FIFOs opened with `from_fh()` or `from_fd()` have no path. Reopen them
+   through `/proc/self/fd/N` if Hurd supports it, and croak otherwise.
+
 ## 2026-12-07 — A dead writer is reported, not fatal
 
 **Ruling: a writer that stops partway through a message produces one error
@@ -127,6 +183,23 @@ callbacks or wire format bumps it.**
 No XS release exists, so no installed copy has the old contract.
 
 Revisit if: an XS release happens before this work lands.
+
+## 2026-12-06 — Pipe.pm POD conforms to TEMPLATE.pod mechanically
+
+**Ruling: `PP/lib/Atomic/Pipe.pm` follows the template's headings, NOTES
+lists, tail sections and highlighter lines, but keeps its XS ENHANCEMENTS,
+MIXED DATA MODE, LOST MESSAGES and COMPRESSION topic sections, a separate
+wire-format section, and methods grouped by purpose rather than in code
+order. XS ENHANCEMENTS and LOST MESSAGES were added on 2026-12-07 at the
+owner's request.**
+
+Mixed data mode, lost messages and the wire format are concepts a reader
+needs in one place. Lost messages are shared by `read_message`,
+`get_line_burst_or_data` and `partial_timeout`. XS ENHANCEMENTS tells a
+reader who needs speed to install the XS backend, with numbers. Rejected: full conformance (DESCRIPTION cut to a few sentences,
+methods in code order).
+
+Revisit if: the template gains a place for topic sections.
 
 ## 2026-12-06 — Constructors reject unknown options
 
