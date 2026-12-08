@@ -18,6 +18,7 @@
     - Require perl 5.14.
     - resize() croaks on a size that is not a whole number from 1 to 2**31-1, instead of letting a large value wrap and shrink the pipe.
     - Declare Win32::API and Win32API::File as prerequisites on Windows, where every use of Atomic::Pipe needs them.
+    - Use Atomic::Pipe::XS when it is installed and ATOMIC_PIPE_NO_XS is not set, and report the backend in use with BACKEND().
     - Send character strings in messages and bursts as their stored bytes instead of dying, and return such messages from the reader as the same string.
     - Readers older than 0.034 cannot read messages sent from character strings.
     - A forked child or new thread drops the output queue it inherited instead of sending the parent's queued parts a second time.

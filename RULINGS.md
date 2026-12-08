@@ -118,6 +118,16 @@ reporting success. Clamping was rejected because root may legally exceed
 
 Revisit if: the kernel interface changes.
 
+## 2026-12-07 — `ABI_VERSION` stays 1 until the first XS release
+
+**Ruling: `Atomic::Pipe::XS::ABI_VERSION` stays 1 through development and is
+frozen at the first release. After that, any change to the shared hash keys,
+callbacks or wire format bumps it.**
+
+No XS release exists, so no installed copy has the old contract.
+
+Revisit if: an XS release happens before this work lands.
+
 ## 2026-12-06 — Constructors reject unknown options
 
 **Ruling: every constructor croaks on an unknown option, naming the valid
@@ -261,6 +271,20 @@ only the public API.
 
 Revisit if: the owner revives IPC-Manager.
 
+## 2026-12-06 — PP and XS dists version independently
+
+**Ruling: `Atomic-Pipe` and `Atomic-Pipe-XS` carry independent version numbers.
+Each XS release requires `Atomic::Pipe >=` the PP version current when that XS
+release is made. `ABI_VERSION` guards the runtime pairing. PP tags stay
+`v%V`, XS tags are `XS-v%V`.**
+
+Lockstep was rejected because every PP-only fix would force an XS release.
+The minimum-version pin keeps the shared tests shipped in an XS tarball from
+running against an older PP than they were written for.
+
+Revisit if: releasing becomes error-prone because the pin is forgotten, or
+shared tests fail on CPAN Testers from skew anyway.
+
 ## 2026-12-06 — Shared tests live once, in root t/
 
 **Ruling: tests that apply to both backends live in the repository root `t/`
@@ -275,6 +299,18 @@ decision.
 
 Revisit if: version skew between the dists makes shared tests fail on CPAN
 Testers.
+
+## 2026-12-06 — PP changes stay small and serve the XS work
+
+**Ruling: the pure-Perl implementation changes only to load and hand off to
+the XS backend, to fix real bugs, and for refactors that simplify the PP code
+and make the XS easier.**
+
+No modernising or unrelated cleanup of the PP code as part of the XS work. Bug
+fixes land as their own commits.
+
+Revisit if: a refactor would grow the PP code or add a layer only the XS
+backend uses. Raise that with the owner first.
 
 ## 2026-12-06 — Minimum perl is 5.14 for both dists
 

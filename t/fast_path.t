@@ -60,11 +60,31 @@ for my $mixed (0, 1) {
     }
 }
 
-subtest debug_mode_reports_parts => sub {
+# A message may not fit in the pipe (4 KB on some systems), and one process
+# both writes and reads here. A blocking writer would hang, so both ends are
+# non-blocking, and read_until_done() flushes the writer's queue before each
+# read.
+sub nonblocking_pair {
     my ($r, $w) = Atomic::Pipe->pair;
+    $_->blocking(0) for $r, $w;
+    return ($r, $w);
+}
+
+sub read_until_done {
+    my ($r, $w, @args) = @_;
+    my $until = time + 10;
+    my $out;
+    until (defined($out) || time > $until) {
+        $w->flush;
+        $out = $r->read_message(@args);
+    }
+    return $out;
+}
+
+subtest debug_mode_reports_parts => sub {
+    my ($r, $w) = nonblocking_pair();
     $w->write_message('d' x ($part * 2 + 1));
-    $w->close;
-    my $out = $r->read_message(debug => 1);
+    my $out = read_until_done($r, $w, debug => 1);
     is($out->{parts}, [2, 1, 0], 'debug lists every part id');
     is(length($out->{message}), $part * 2 + 1, 'debug message intact');
 };
@@ -72,17 +92,25 @@ subtest debug_mode_reports_parts => sub {
 subtest partial_state_visible => sub {
     # Callers such as IPC::Manager inspect {state}{buffers} and {parts} to drop
     # half-received messages from writers that died.
-    my ($r, $w) = Atomic::Pipe->pair;
-    $w->write_message('p' x ($part * 2 + 1));
-    $w->close;
+    my ($r, $w) = nonblocking_pair();
 
-    my ($id) = $r->_extract_message(one_part_only => 1);
-    is($id, 2, 'took the first part only');
+    # Write the parts by hand, so the reader can be stopped after the first.
+    my $raw = sub {
+        my ($id, $bytes, $cont) = @_;
+        my $frame = pack('l2L2', $$, 0, $id, length($bytes) | ($cont ? 0x20000000 : 0)) . $bytes;
+        syswrite($w->wh, $frame) == length($frame) or die "Could not write: $!";
+    };
+
+    $raw->(2, 'p' x $part);
+    is($r->read_message, undef, 'the first part alone is not a message');
     my $tag = "$$:0";
     ok(exists $r->{state}->{buffers}->{$tag}, 'partial message buffered under pid:tid');
     is($r->{state}->{parts}->{$tag}, [2], 'part ids tracked');
 
-    is(length($r->read_message), $part * 2 + 1, 'rest of the message completes it');
+    $raw->(1, 'p' x $part, 1);
+    is($r->read_message, undef, 'the second part is not the end either');
+    $raw->(0, 'p', 1);
+    is(length(read_until_done($r, $w)), $part * 2 + 1, 'rest of the message completes it');
     ok(!exists $r->{state}->{buffers}->{$tag}, 'state cleared once complete');
 };
 

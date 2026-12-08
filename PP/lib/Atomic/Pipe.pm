@@ -1302,28 +1302,31 @@ sub _extract_message {
         my ($pid, $tid, $id) = @part;
         my ($message, $flags, $parts) = $self->_assemble(@part);
 
-        unless (defined $message) {
-            return ($id, undef) if $params{one_part_only};
-            next;
-        }
+        next unless defined $message;
 
-        my $message = delete $state->{buffers}->{$tag};
-        my $parts   = delete $state->{parts}->{$tag};
-
-        return ($id, $message, $key->{compressed}) unless $params{debug};
-
-        return (
-            $id,
-            {
-                message => $message,
-                parts   => $parts,
-                pid     => $key->{pid},
-                tid     => $key->{tid},
-            },
-            $key->{compressed},
-        );
+        return ($id, $message, $flags) unless $params{debug};
+        return ($id, {message => $message, parts => $parts // [$id], pid => $pid, tid => $tid}, $flags);
     }
 }
+
+# Use the optional XS backend when it is installed. This runs after every
+# sub above is compiled, so the pure-Perl versions stay reachable as
+# _pp_<name> for the XS code to call on debug reads.
+my $BACKEND = 'PP';
+unless (IS_WIN32 || $ENV{ATOMIC_PIPE_NO_XS}) {
+    local $@;
+    if (eval { require Atomic::Pipe::XS; 1 } && ($Atomic::Pipe::XS::ABI_VERSION // 0) == 1) {
+        no strict 'refs';
+        no warnings 'redefine';
+        for my $name (qw/write_message write_burst flush read_message get_line_burst_or_data/) {
+            *{"_pp_$name"} = \&{$name};
+            *{$name} = \&{"Atomic::Pipe::XS::$name"};
+        }
+        $BACKEND = 'XS';
+    }
+}
+
+sub BACKEND { $BACKEND }
 
 1;
 
