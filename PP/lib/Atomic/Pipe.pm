@@ -158,6 +158,8 @@ sub use_io_select {
     my $self = shift;
     if (@_) {
         croak "IO::Select is not installed, cannot enable use_io_select" if $_[0] && !HAVE_IO_SELECT;
+        croak "Cannot turn off use_io_select while partial_timeout is set"
+            if !$_[0] && $self->{+PARTIAL_TIMEOUT} && $self->{+RH};
         $self->{+USE_IO_SELECT} = $_[0] ? 1 : 0;
         delete $self->{_select} unless $_[0];
     }
@@ -166,22 +168,91 @@ sub use_io_select {
     return defined($val) ? ($val ? 1 : 0) : IS_WIN32 ? 0 : 1;
 }
 
-sub compression                 { $_[0]->{+COMPRESSION} }
-sub compression_level           { $_[0]->{+COMPRESSION_LEVEL} }
-sub compression_dictionary      { $_[0]->{+COMPRESSION_DICTIONARY} }
-sub compression_dictionary_file { $_[0]->{+COMPRESSION_DICTIONARY_FILE} }
-sub keep_compressed             { $_[0]->{+KEEP_COMPRESSED} ? 1 : 0 }
-# The threshold in effect (default included) while compress_large_only is on.
-sub compression_threshold {
+sub partial_timeout {
     my $self = shift;
-    return undef unless $self->compress_large_only;
-    return $self->_large_threshold;
+
+    croak "Not a reader" unless $self->{+RH};
+
+    if (@_) {
+        my ($seconds) = @_;
+        if (defined $seconds) {
+            croak "partial_timeout must be a positive number of seconds"
+                unless Scalar::Util::looks_like_number($seconds) && $seconds > 0;
+            croak "partial_timeout is not supported on Windows" if IS_WIN32;
+            croak "partial_timeout requires use_io_select" unless $self->use_io_select;
+        }
+        $self->{+PARTIAL_TIMEOUT} = $seconds;
+        delete $self->{+STATE}->{watch} if $self->{+STATE};    # clocks restart
+    }
+
+    return $self->{+PARTIAL_TIMEOUT};
 }
 
-sub compress_large_only {
-    my $self = shift;
-    return 1 if $self->{+COMPRESS_LARGE_ONLY} || defined $self->{+COMPRESSION_THRESHOLD};
-    return 0;
+# Seconds for partial_timeout, from the monotonic clock where the system has
+# one. The first call loads Time::HiRes, picks the clock and replaces _now()
+# with it, so later calls skip the choice and a sub call.
+sub _now {
+    require Time::HiRes;
+    my $mono = eval { Time::HiRes::CLOCK_MONOTONIC() };
+    my $clock = (defined($mono) && eval { Time::HiRes::clock_gettime($mono); 1 })
+        ? sub { Time::HiRes::clock_gettime($mono) }
+        : \&Time::HiRes::time;
+
+    no warnings 'redefine';
+    *_now = $clock;
+    return $clock->();
+}
+
+# With partial_timeout, give up on messages whose writer had room to send the
+# rest and did not within the timeout. The clock for a message starts once
+# its writer had room: the reader found the pipe empty ($drained), or read a
+# pipe's worth since the message's last part. Returns how many messages were
+# given up on, and the seconds until the next deadline (undef with none
+# pending).
+sub _check_partials {
+    my ($self, $drained) = @_;
+
+    my $state   = $self->{+STATE};
+    my $buffers = $state && $state->{buffers};
+    unless ($buffers && %$buffers) {
+        delete $state->{watch} if $state;
+        return (0, undef);
+    }
+
+    my $timeout = $self->{+PARTIAL_TIMEOUT};
+    my $read    = $self->{_bytes_read} // 0;
+    my $cycle   = $self->size || DEFAULT_READ_SIZE();
+    my $now     = _now();
+    my $watch   = $state->{watch} //= {};
+
+    delete $watch->{$_} for grep { !exists $buffers->{$_} } keys %$watch;
+
+    my ($expired, $wait) = (0, undef);
+    for my $tag (sort keys %$buffers) {
+        my $parts = @{$state->{parts}->{$tag}};
+        my $rec   = $watch->{$tag};
+        $rec = $watch->{$tag} = {parts => $parts, read => $read} unless $rec && $rec->{parts} == $parts;
+        $rec->{start} //= $now if $drained || $read - $rec->{read} >= $cycle;
+
+        my $left = defined($rec->{start}) ? $rec->{start} + $timeout - $now : $timeout;
+        if ($left <= 0) {
+            # The deadline passed, but the rest of the message may already be
+            # in the pipe. Give up only once the pipe is empty, or after
+            # another pipe's worth has been read.
+            $rec->{due} //= $read;
+            if ($drained || $read - $rec->{due} >= $cycle) {
+                delete $watch->{$tag};
+                $self->_lose_partial($tag, 'timed out waiting for the rest of the message');
+                $expired++;
+                next;
+            }
+            $left = 0;
+        }
+
+        $wait = $left if !defined($wait) || $left < $wait;
+    }
+
+    return ($expired, $wait);
 }
 
 sub fill_buffer {
@@ -200,10 +271,37 @@ sub fill_buffer {
     my $use_select = $self->use_io_select;
 
     if ($use_select) {
-        my $sel = $self->{_select} //= IO::Select->new($rh);
+        my $sel      = $self->{_select} //= IO::Select->new($rh);
         my $blocking = $self->{+READ_BLOCKING} // 1;
-        my @ready = $sel->can_read($blocking ? undef : 0);
-        return 0 unless @ready;
+        my $timeout  = $self->{+PARTIAL_TIMEOUT};
+
+        while (1) {
+            my ($expired, $wait) = $timeout ? $self->_check_partials(0) : (0, undef);
+            return 0 if $expired;
+
+            # Look without waiting first, so an empty pipe is seen as empty
+            # even when other writers keep a blocking wait short.
+            if ($timeout || !$blocking) {
+                local $! = 0;
+                last if $sel->can_read(0);
+
+                # Nothing to read: the pipe is empty, so every writer had room.
+                if ($timeout && !$RETRY_ERRNO{0 + $!}) {
+                    ($expired, $wait) = $self->_check_partials(1);
+                    return 0 if $expired;
+                }
+                return 0 unless $blocking;
+            }
+
+            # A blocking reader waits no longer than the next deadline.
+            local $! = 0;
+            last if $sel->can_read($wait);
+
+            # A signal or the deadline ended the wait, so wait again. A
+            # select error is left for the sysread below to report.
+            next if !$! || $RETRY_ERRNO{0 + $!};
+            last;
+        }
     }
     elsif (IS_WIN32 && defined($self->{+READ_BLOCKING}) && !$self->{+READ_BLOCKING}) {
         $to_read = min($self->_win32_pipe_ready(), $to_read);
@@ -220,12 +318,13 @@ sub fill_buffer {
                 next unless $use_select; # retry on EINTR in fallback mode
                 return 0;               # IO::Select handles EINTR
             }
-            $self->throw_invalid("$!");
+            croak "Could not read from the pipe: $!";
         }
 
         if ($got) {
             $self->{+IN_BUFFER} .= $rbuff;
             $self->{+IN_BUFFER_SIZE} += $got;
+            $self->{_bytes_read} += $got if $self->{+PARTIAL_TIMEOUT};
             return $got;
         }
         else {
@@ -1048,8 +1147,115 @@ sub _assemble {
     $state->{buffers}->{$tag} .= $data;
     return unless $id == 0;
 
-    delete $state->{parts}->{$tag};
-    return (delete($state->{buffers}->{$tag}), $flagged);
+    if ($state->{orphans} && $state->{orphans}->{$tag}) {
+        $self->_lose_partial($tag, 'the first part never arrived');
+        return;
+    }
+
+    my $parts = delete $state->{parts}->{$tag};
+    return (delete($state->{buffers}->{$tag}), $flags, $parts);
+}
+
+# Queue an error for get_line_burst_or_data() to return or read_message() to
+# throw. Fields not given are unknown.
+sub _queue_error {
+    my ($self, %info) = @_;
+    push @{($self->{+STATE} //= {})->{errors}} => {
+        pid            => undef,
+        tid            => undef,
+        parts_expected => undef,
+        parts_received => 0,
+        bytes_received => length($info{partial}),
+        %info,
+    };
+    return;
+}
+
+# Give up on the message being assembled for $tag and queue it as an error.
+sub _lose_partial {
+    my ($self, $tag, $reason) = @_;
+
+    my $state  = $self->{+STATE};
+    my $parts  = delete $state->{parts}->{$tag};
+    my $data   = delete $state->{buffers}->{$tag};
+    my $orphan = $state->{orphans} && delete $state->{orphans}->{$tag};
+    my ($pid, $tid) = split /:/, $tag;
+
+    $self->_queue_error(
+        pid            => $pid,
+        tid            => $tid,
+        reason         => $reason,
+        parts_expected => $orphan ? undef : $parts->[0] + 1,
+        parts_received => scalar(@$parts),
+        partial        => $data,
+    );
+}
+
+# Remove and return everything in the input buffer.
+sub _take_rest {
+    my $self  = shift;
+    my $bytes = substr($self->{+IN_BUFFER}, 0, $self->{+IN_BUFFER_SIZE}, '');
+    $self->{+IN_BUFFER_SIZE} = 0;
+    return $bytes;
+}
+
+# At EOF the rest of the buffer is a message part that was cut short. $lead
+# is the number of frame bytes before its header, and $skip the number before
+# its payload.
+sub _truncated {
+    my ($self, $lead, $skip) = @_;
+
+    my $bytes  = $self->_take_rest;
+    my $reason = 'the pipe closed partway through a message part';
+
+    return $self->_queue_error(reason => $reason, partial => substr($bytes, $lead))
+        if length($bytes) < $lead + $psize;
+
+    my ($pid, $tid, undef, $size) = unpack("x$lead l2L2", $bytes);
+
+    # If the cut-off part continues a message already being assembled, report
+    # that message once, with this part's bytes added.
+    my $state = $self->{+STATE};
+    my $tag   = "$pid:$tid";
+    if (($size & SIZE_CONT_FLAG) && $state && $state->{buffers} && exists $state->{buffers}->{$tag}) {
+        $state->{buffers}->{$tag} .= substr($bytes, $skip);
+        return $self->_lose_partial($tag, $reason);
+    }
+
+    $self->_queue_error(pid => $pid, tid => $tid, reason => $reason, partial => substr($bytes, $skip));
+}
+
+# At EOF, every message still being assembled will never finish. Queues an
+# error for each and returns how many errors are waiting.
+sub _report_eof {
+    my $self  = shift;
+    my $state = $self->{+STATE} or return 0;
+
+    $self->_lose_partial($_, 'the pipe closed before the message finished') for sort keys %{$state->{buffers} // {}};
+
+    return $state->{errors} ? scalar(@{$state->{errors}}) : 0;
+}
+
+# Remove and return the oldest queued error.
+sub _next_error {
+    my $self   = shift;
+    my $state  = $self->{+STATE} or return;
+    my $errors = $state->{errors} or return;
+
+    my $info = shift @$errors;
+    delete $state->{errors} unless @$errors;
+    return $info;
+}
+
+sub _error_string {
+    my ($self, $info) = @_;
+
+    my $from = defined($info->{pid}) ? "pid $info->{pid} tid $info->{tid}" : "an unknown writer";
+    my $got  = defined($info->{parts_expected})
+        ? "got $info->{parts_received} of $info->{parts_expected} parts"
+        : "got $info->{bytes_received} bytes";
+
+    return "Lost a message from $from: $info->{reason} ($got)";
 }
 
 sub read_message {

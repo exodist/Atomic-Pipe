@@ -23,8 +23,14 @@
     - A forked child or new thread drops the output queue it inherited instead of sending the parent's queued parts a second time.
     - Keep queued output intact when a signal handler writes to the same pipe while a write is blocked.
     - Read printed lines in mixed data mode in linear time, so text-heavy streams are several times faster in pure Perl.
+    - If a writer stops partway through a message, only that message is lost, and reading carries on after read_message() croaks once or get_line_burst_or_data() returns ('error', \%info).
+    - Report a message whose first part never arrived, or whose writer started another message, instead of returning a corrupt message.
+    - If a message part is cut off at EOF or a read fails, the pipe no longer becomes permanently invalid, which now happens only for a plain-mode part with an impossible size.
+    - In mixed data mode, if a frame's length cannot fit in one atomic write, the frame is read as line text.
     - write_burst() croaks if given undefined data, instead of warning and sending an empty burst.
     - get_line_burst_or_data(peek_line => 1) copies the unfinished line once per call instead of once for each frame it reads past.
+    - Add the partial_timeout reader option, which reports a message whose writer stopped between parts for longer than the timeout, even on a blocking reader. It is not available on Windows.
+    - A blocking read with use_io_select keeps waiting when a signal handler returns, instead of returning undef as if at EOF.
     - eof() returns false at once when data is buffered, instead of a blocking reader waiting for more.
     - eof() stays false while a message part is still in the read buffer, so a reader loop reports a writer that died partway through a message part instead of ending quietly.
     - Send an empty message as one part instead of silently dropping it.

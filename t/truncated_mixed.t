@@ -6,7 +6,7 @@ use Atomic::Pipe;
 sub burst_head { my ($size) = @_; "\x0E\x11" . pack('nN', $size, $size ^ Atomic::Pipe::FRAME_CHECK()) }
 
 # get_line_burst_or_data must never spin inside a single call. A message
-# truncated by EOF must throw (poisoned pipe), and a message still in flight
+# truncated by EOF is returned as an error, and a message still in flight
 # on a non-blocking pipe must return empty so the caller can select() and
 # retry. Both cases used to loop forever inside one call.
 
@@ -38,15 +38,50 @@ sub one_call {
     return ($err, @got);
 }
 
-subtest truncated_message_at_eof_throws => sub {
+subtest truncated_message_at_eof_is_an_error => sub {
     my ($r, $w) = Atomic::Pipe->pair(mixed_data_mode => 1);
     syswrite($w->wh, substr($wire, 0, $cut)) or die "syswrite: $!";
     $w->close;
     $r->blocking(0);
 
-    my ($err) = one_call($r);
+    my ($err, $type, $info) = one_call($r);
     unlike($err, qr/DEADLINE/, "the call returned instead of spinning");
-    like($err, qr/invalid state/i, "a message truncated by EOF throws");
+    is($err,  '',      "no exception");
+    is($type, 'error', "a message truncated by EOF is returned as an error");
+    like(
+        $info,
+        {pid => $$, tid => 0, reason => 'the pipe closed partway through a message part', partial => 'A' x ($cut - 22)},
+        "the error carries what arrived"
+    );
+    ($err, $type) = one_call($r);
+    is($type, undef, "then EOF");
+};
+
+subtest truncated_burst_at_eof_is_an_error => sub {
+    my ($r, $w) = Atomic::Pipe->pair(mixed_data_mode => 1);
+    syswrite($w->wh, "line\n" . burst_head(100) . "partial burst") or die "syswrite: $!";
+    $w->close;
+
+    my ($err, @got) = one_call($r);
+    is(\@got, [line => "line\n"], "the line before the burst comes first");
+    my ($type, $info);
+    ($err, $type, $info) = one_call($r);
+    is($type, 'error', "a burst truncated by EOF is returned as an error");
+    like($info, {pid => undef, reason => 'the pipe closed partway through a burst', partial => 'partial burst'}, "with what arrived");
+};
+
+subtest 'unfinished line before a cut-off frame comes first' => sub {
+    my ($r, $w) = Atomic::Pipe->pair(mixed_data_mode => 1);
+    syswrite($w->wh, "ab" . burst_head(9) . "xy") or die "syswrite: $!";
+    $w->close;
+
+    my @warnings;
+    local $SIG{__WARN__} = sub { push @warnings => @_ };
+    my (undef, @line)  = one_call($r);
+    my (undef, @error) = one_call($r);
+    is(\@line, [line => "ab"], "the line text first");
+    like(\@error, [error => {partial => 'xy', bytes_received => 2}], "then the cut-off burst, with what arrived");
+    is(\@warnings, [], "no warnings");
 };
 
 subtest 'a frame head cut off at EOF is line text' => sub {
@@ -80,7 +115,7 @@ subtest partial_message_pre_eof_returns_empty => sub {
 
 subtest partial_burst_pre_eof_returns_empty => sub {
     my ($r, $w) = Atomic::Pipe->pair(mixed_data_mode => 1);
-    syswrite($w->wh, "\x0Epartial-burst-without-terminator") or die "syswrite: $!";
+    syswrite($w->wh, burst_head(100) . "partial burst") or die "syswrite: $!";
     $r->blocking(0);
 
     my ($err, @got) = one_call($r);

@@ -48,6 +48,55 @@ messages are about 5-8% slower. Bursts, lines, plain mode and XS showed no measu
 Revisit if: a false frame is reported in practice, or the pure-Perl cost
 matters to a consumer.
 
+## 2026-12-07 — A dead writer is reported, not fatal
+
+**Ruling: a writer that stops partway through a message produces one error
+for that message, and the reader keeps going. `read_message` croaks with a
+plain string, and callers wrap it in `eval` to keep reading from other writers.
+`get_line_burst_or_data` returns `('error', \%info)` instead of dying, where
+`%info` holds the pid, tid, parts expected and received, bytes received, the
+partial bytes, and the reason. `eof()` is false while errors are unreported.**
+
+A fatal error lets one bad writer stop every writer's messages, and a silent
+drop hides data loss. Parts are written atomically, so after a dead writer the
+stream is still aligned and reading on is safe. Rejected: croak and mark the
+pipe invalid (the old mixed-mode behavior), silent undef (the old plain-mode
+behavior), and an exception object for the croak.
+
+Errors are detected at EOF, when a writer starts a new message with one still
+pending, when parts arrive with no first part (a continuation flag on every
+part but the first tells them apart), and, opt-in, by `partial_timeout`.
+
+Revisit if: callers need structured errors from `read_message`.
+
+## 2026-12-07 — `partial_timeout` is opt-in and needs IO::Select
+
+**Ruling: a reader option `partial_timeout => $seconds` reports a pending
+partial message as an error once the writer has had room to send the rest
+(the reader drained the pipe or read `size()` bytes since its last part) and
+the timeout has passed. It requires `use_io_select` to be in effect and
+croaks otherwise. It works for blocking readers by bounding the select wait.**
+
+Opt-in because a non-blocking writer may legitimately leave parts queued until
+it next flushes, and a timeout would call it dead. IO::Select is required
+because a blocking `sysread` cannot be woken without `alarm`, which belongs to
+the caller.
+
+Revisit if: false positives show up in practice, or Windows needs it.
+
+## 2026-12-07 — Only plain-mode misalignment is sticky
+
+**Ruling: the only error that leaves the pipe permanently invalid is a plain
+mode header with an impossible size (more than `PIPE_BUF - 16`), which means
+the stream is misaligned with no way to resync. Truncation at EOF and OS read
+errors are reported without marking the pipe invalid.**
+
+Errors at EOF have nothing after them to protect, and OS errors repeat by
+themselves. Mixed mode can resync on the next frame start, so an impossible
+frame length there is treated as line text.
+
+Revisit if: a new error case appears that leaves the stream misaligned.
+
 ## 2026-12-07 — Queued output belongs to the process and thread that queued it
 
 **Ruling: a forked child or cloned thread drops a writer's inherited output
