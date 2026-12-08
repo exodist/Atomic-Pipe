@@ -146,9 +146,11 @@ step 2 when PP has moved on since the pin was last set.
   header and its data, with part ids counting down to 0. Bit 30 of `size`
   (`0x40000000`) marks a message whose string was stored as UTF-8, and bit 29
   (`0x20000000`) marks every part but a message's first. In mixed
-  data mode a burst is `\x0E \x11 <2-byte length> <data>` and a message part
-  is `\x0E \x10 <header> <data>`. Mixing Atomic::Pipe versions across a pipe
-  is unsupported (see `RULINGS.md`), so the format may change.
+  data mode a burst is `\x0E \x11 <2-byte length> <4-byte check> <data>` and a
+  message part is `\x0E \x10 <header> <4-byte check> <data>`. The check lets
+  the reader reject printed bytes that only look like a frame. Mixing
+  Atomic::Pipe versions across a pipe is unsupported (see `RULINGS.md`), so
+  the format may change.
 - Object state lives in the blessed hash under the key names defined by the
   `use constant` block in `Atomic::Pipe`. Callers outside the module read
   some of it (see Related repositories).

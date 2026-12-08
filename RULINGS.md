@@ -18,6 +18,66 @@ see `~/projects/Agents/AGENTS.md` under "What earns a place in `RULINGS.md`".
 
 ---
 
+## 2026-12-22 — Mixed-mode frames carry a 4-byte header check
+
+**Ruling: every mixed-mode frame carries a 4-byte check after its length or
+header. A burst is `\x0E \x11 <2-byte length> <check> <data>`, and its check
+is `length ^ 0xA55A3CC3`. A message part is `\x0E \x10 <16-byte header>
+<check> <chunk>`, and its check is the 32-bit sum of the header's four
+big-endian 32-bit words, XOR `0xA55A3CC3`. The reader takes bytes for a frame only when
+the check matches and the length fits in one atomic write. A frame header cut
+off at EOF is line text.**
+
+The owner plans to run test output through mixed data mode, and a test may
+print binary data. With the length check alone, up to 59% of candidate false
+bursts and 31% of candidate false message parts were taken for frames on
+structured data (packed structs, Storable, x86 code). On random bytes the
+rates were about 1 in 16 and 1 in 130,000. With a 4-byte check, none of about
+210 million offsets passed, across random, image, gzip, ELF, struct and
+Storable data. A 2-byte check let through about 1 in a million and cost the
+same as the 4-byte check.
+
+Rejected: a checksum of the data, which the reader can test only after the
+claimed length has arrived, so a false frame still holds back the lines
+after it. The owner preferred the header check and accepted the longer
+header.
+
+The cost: a frame holds at most 4 bytes less data, and pure-Perl mixed-mode
+messages are about 5-8% slower. Bursts, lines, plain mode and XS showed no measurable change.
+
+Revisit if: a false frame is reported in practice, or the pure-Perl cost
+matters to a consumer.
+
+## 2026-12-06 — Delimiters are fixed single bytes
+
+**Ruling: mixed data mode uses fixed delimiters: `\x0E` starts every frame,
+`\x10` marks a message part, and `\x11` marks a burst. Constructors croak on
+`burst_prefix`, `burst_postfix`, and `message_key`.**
+
+Configurable and multi-byte delimiters needed the reader to hold back a
+possible partial prefix across reads. Nobody used them outside this
+project's tests.
+
+Revisit if: a consumer needs a different frame marker.
+
+## 2026-12-06 — Mixed-mode frames carry their length, not an end marker
+
+Amended 2026-12-22: each frame also carries a 4-byte check after its length or
+header. See "Mixed-mode frames carry a 4-byte header check".
+
+**Ruling: a mixed-mode burst is `\x0E \x11 <2-byte length> <data>`, and a
+message part is `\x0E \x10 <16-byte header> <chunk>`. Neither has an end
+marker. A burst holds at most 65535 bytes of data even where `PIPE_BUF`
+allows more. On a larger `PIPE_BUF` the writer caps bursts at 65535 bytes
+rather than croaking. If the byte after `\x0E` is not a frame type, the
+`\x0E` is line text.**
+
+Bursts used to end at the next `\x0F`, so binary data could end a burst
+early. Plain-mode bursts stay raw bytes with no framing, for readers that
+are not Atomic::Pipe.
+
+Revisit if: bursts need to exceed 65535 bytes.
+
 ## 2026-12-06 — Compression is removed
 
 **Ruling: Atomic::Pipe has no compression. Constructors croak on the old
@@ -33,6 +93,63 @@ reader, works the same when the caller compresses. The owner owns every
 consumer, and none used it.
 
 Revisit if: a consumer needs transparent compression back.
+
+## 2026-12-06 — Concurrent writers never interleave or break messages
+
+**Ruling: every change must keep the core contract. Several writers on one
+pipe can send messages (including multi-part ones) and bursts at the same
+time, in plain and mixed mode, and the reader gets each message and burst
+whole and correctly reassembled.**
+
+Stated by the owner when approving the reader restructure (the eof() change
+with exactly a header buffered at EOF, and dropping `state{key}`). Shared
+tests exercise it with several concurrent writers, multi-part and UTF-8
+messages, bursts, and small read sizes, on both backends. Printed lines are
+not part of the contract: they stay whole only as far as a single small
+write(2) is atomic.
+
+Revisit if: never without the owner. This is the module's purpose.
+
+## 2026-12-06 — PP stringifies object payloads
+
+**Ruling: the pure-Perl writers stringify a reference before checking it for
+UTF-8, so an object with overloaded stringification is sent as its string,
+matching XS.**
+
+The complexity auditor flagged this as support nobody asked for. The owner
+kept it: it costs nothing measurable and keeps the backends identical.
+
+Revisit if: it shows up as a measurable cost.
+
+## 2026-12-06 — Mixing Atomic::Pipe versions is unsupported
+
+**Ruling: both ends of a pipe are expected to run the same Atomic::Pipe
+version. Mixing versions is documented as unsupported and may break, and
+wire-format changes need not stay readable by older versions.**
+
+Raised when review found that the UTF-8 flag makes a 0.033 reader lose the
+rest of the stream on upgraded-ASCII strings that 0.033 writers sent fine.
+Rejected: flagging only non-ASCII strings to keep that working.
+
+Revisit if: a real deployment needs mixed versions, such as a rolling
+upgrade of long-running processes.
+
+## 2026-12-06 — UTF-8 strings: send stored bytes, flag messages
+
+**Ruling: `write_message()` and `write_burst()` send a string's stored bytes as
+they are, with no conversion and no wide-character check. A message whose
+string was stored as UTF-8 sets bit 30 (`0x40000000`) of every part's size
+field, and the reader marks the reassembled message as UTF-8 again, so it
+comes back `eq` to what was sent. Bursts have no header and carry no flag. The
+reader gets bytes and decodes them itself.**
+
+Rejected: dying on UTF-8 strings (the owner does not want messages to fail on
+them), and a marker byte for UTF-8 bursts (a burst format change with no
+known need). The flag is set for every string stored as UTF-8, ASCII
+included, so an older reader breaks on text that older writers sent fine.
+That is accepted, see "Mixing Atomic::Pipe versions is unsupported".
+
+Revisit if: someone needs bursts to round-trip text strings without decoding.
 
 ## 2026-12-06 — IPC-Manager may break, DBIx-QuickORM may not
 

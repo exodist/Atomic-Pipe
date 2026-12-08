@@ -1,7 +1,21 @@
 {{$NEXT}}
 
     - Remove zstd compression, so compress large payloads yourself and send them with write_message().
+    - Mixed data mode frames now carry their length instead of ending at \x0F, so bursts may hold any bytes.
+    - Mixed data mode frames carry a 4-byte check of their header, so printed binary data is almost never taken for a burst or message.
+    - The wire format changed, so both ends of a pipe must run this version.
+    - A mixed data mode burst holds at most 65535 bytes.
+    - In mixed data mode, a \x0E in printed text that does not start a frame is read as line text.
+    - Remove the burst_prefix, burst_postfix and message_key options.
+    - Remove the undocumented delimiter_size() method.
     - Require perl 5.14.
+    - Send character strings in messages and bursts as their stored bytes instead of dying, and return such messages from the reader as the same string.
+    - Readers older than 0.034 cannot read messages sent from character strings.
+    - Read printed lines in mixed data mode in linear time, so text-heavy streams are several times faster in pure Perl.
+    - write_burst() croaks if given undefined data, instead of warning and sending an empty burst.
+    - get_line_burst_or_data(peek_line => 1) copies the unfinished line once per call instead of once for each frame it reads past.
+    - get_line_burst_or_data(peek_line => 1) now peeks a pending line of "0" too.
+    - In mixed data mode, a \r\n split across two reads now ends one line, not two, and after a lone \r the reader waits for the next byte or EOF.
 
 0.033     2026-10-18 11:15:32-07:00 America/Los_Angeles
 

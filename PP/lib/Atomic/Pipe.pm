@@ -4,10 +4,8 @@ use warnings;
 
 our $VERSION = '0.034';
 
-use IO();
 use IO::Handle();
 use Fcntl();
-use bytes();
 
 BEGIN {
     if (eval { require IO::Select; 1 }) {
@@ -60,15 +58,7 @@ BEGIN {
         *DEFAULT_READ_SIZE = sub() { $read_size };
     }
 
-    my $can_thread = 1;
-    $can_thread &&= $] >= 5.008001;
-    $can_thread &&= $Config{'useithreads'};
-
-    # Threads are broken on perl 5.10.0 built with gcc 4.8+
-    if ($can_thread && $] == 5.010000 && $Config{'ccname'} eq 'gcc' && $Config{'gccversion'}) {
-        my @parts = split /\./, $Config{'gccversion'};
-        $can_thread = 0 if $parts[0] > 4 || ($parts[0] == 4 && $parts[1] >= 8);
-    }
+    my $can_thread = $Config{'useithreads'};
 
     $can_thread &&= !$INC{'Devel/Cover.pm'};
 
@@ -103,28 +93,37 @@ use constant IN_BUFFER      => 'in_buffer';
 use constant IN_BUFFER_SIZE => 'in_buffer_size';
 use constant READ_BLOCKING  => 'read_blocking';
 use constant WRITE_BLOCKING => 'write_blocking';
-use constant BURST_PREFIX   => 'burst_prefix';
-use constant BURST_POSTFIX  => 'burst_postfix';
-use constant ADJUSTED_DSIZE => 'adjusted_dsize';
-use constant MESSAGE_KEY    => 'message_key';
+use constant MIXED_DATA_MODE => 'mixed_data_mode';
 use constant MIXED_BUFFER   => 'mixed_buffer';
-use constant DELIMITER_SIZE => 'delimiter_size';
 use constant INVALID_STATE  => 'invalid_state';
 use constant HIT_EPIPE      => 'hit_epipe';
 use constant USE_IO_SELECT  => 'use_io_select';
-use constant COMPRESSION                 => 'compression';
-use constant COMPRESSION_LEVEL           => 'compression_level';
-use constant COMPRESSION_DICTIONARY      => 'compression_dictionary';
-use constant COMPRESSION_DICTIONARY_FILE => 'compression_dictionary_file';
-use constant KEEP_COMPRESSED             => 'keep_compressed';
-use constant COMPRESS_LARGE_ONLY         => 'compress_large_only';
-use constant COMPRESSION_THRESHOLD       => 'compression_threshold';
+use constant PARTIAL_TIMEOUT => 'partial_timeout';
+# Bit 30 of the 32-bit part size in a message header marks a message whose
+# string was stored as UTF-8, so the reader can mark it again. Bit 29 marks
+# every part of a message but the first, so the reader can tell a writer that
+# stopped partway through one message and started another. Part sizes never
+# exceed PIPE_BUF, so the high bits are free.
+use constant SIZE_UTF8_FLAG => 0x40000000;
+use constant SIZE_CONT_FLAG => 0x20000000;
+use constant SIZE_MASK      => 0x1FFFFFFF;
 
-# High bit of the 32-bit part size in a message header. Part sizes never exceed
-# PIPE_BUF, so the bit is free; it marks the parts of a compressed message when
-# compress_large_only is in use.
-use constant SIZE_COMPRESSED_FLAG => 0x80000000;
-use constant SIZE_MASK            => 0x7FFFFFFF;
+# Mixed data mode frames. Each burst and message part starts with
+# FRAME_START and a type byte. A burst follows that with a 2-byte length,
+# so it holds at most MAX_BURST bytes. A message part follows it with its
+# 16-byte header. Both then carry a 4-byte check of that length or header, so
+# printed binary that happens to hold FRAME_START and a type byte is not
+# taken for a frame. Neither has an end marker.
+use constant FRAME_START   => "\x0E";    # Shift out
+use constant FRAME_MESSAGE => "\x10";    # Data link escape
+use constant FRAME_BURST   => "\x11";    # Device control 1
+use constant MAX_BURST     => 0xFFFF;
+use constant FRAME_CHECK   => 0xA55A3CC3;
+use constant BURST_HEAD    => 8;     # FRAME_START, type, length, check
+use constant MESSAGE_HEAD  => 22;    # FRAME_START, type, header, check
+
+my $psize = 16;    # pack('l2L2'): pid, tid, part id, size
+my $dsize = PIPE_BUF - $psize;
 
 sub wh  { shift->{+WH} }
 sub rh  { shift->{+RH} }
@@ -202,7 +201,7 @@ sub fill_buffer {
         my $rbuff = '';
         my $got = sysread($rh, $rbuff, $to_read);
         unless(defined $got) {
-            return 0 if $NONBLOCK_ERRNO{0 + $!}; # NON-BLOCKING
+            return 0 if $NONBLOCK_ERRNO{0 + $!};    # Non-blocking, nothing to read
             if ($RETRY_ERRNO{0 + $!}) {
                 next unless $use_select; # retry on EINTR in fallback mode
                 return 0;               # IO::Select handles EINTR
@@ -396,85 +395,14 @@ sub set_mixed_data_mode {
 
     $self->read_blocking(0) if $self->{+RH};
 
-    $self->{+BURST_PREFIX}  //= "\x0E";    # Shift out
-    $self->{+BURST_POSTFIX} //= "\x0F";    # Shift in
-    $self->{+MESSAGE_KEY}   //= "\x10";    # Data link escape
+    $self->{+MIXED_DATA_MODE} = 1;
 }
 
-sub set_compression {
-    my $self = shift;
-    my ($algo, $level) = @_;
-
-    # An explicit call makes the compression setting the caller's own.
-    delete $self->{_compression_implied};
-
-    if (!defined $algo) {
-        delete $self->{+COMPRESSION};
-        delete $self->{+COMPRESSION_LEVEL};
-        delete $self->{_compression_ctx};
-        delete $self->{_compression_cdict};
-        delete $self->{_decompression_ctx};
-        delete $self->{_decompression_ddict};
-        delete $self->{_compress_cache};
-        return;
-    }
-
-    croak "Unknown compression algorithm '$algo'" unless $algo eq 'zstd';
-    croak "compression => 'zstd' requires Compress::Zstd"
-        unless eval { require Compress::Zstd; 1 };
-
-    $self->{+COMPRESSION}       = $algo;
-    # Omitted $level preserves the previously set level; pass undef to
-    # set_compression(undef) first if a full reset back to the default is desired.
-    $self->{+COMPRESSION_LEVEL} = $level if defined $level;
-
-    # Cached objects depend on level / dict; force rebuild.
-    delete $self->{_compression_ctx};
-    delete $self->{_compression_cdict};
-    delete $self->{_decompression_ctx};
-    delete $self->{_decompression_ddict};
-    delete $self->{_compress_cache};
-
-    return;
-}
-
-sub set_compression_dictionary {
-    my ($self, $bytes) = @_;
-    if (defined $bytes) {
-        croak "compression_dictionary requires compression to be enabled"
-            unless defined $self->{+COMPRESSION};
-        $self->{+COMPRESSION_DICTIONARY} = $bytes;
-        delete $self->{+COMPRESSION_DICTIONARY_FILE};
-    }
-    else {
-        delete $self->{+COMPRESSION_DICTIONARY};
-    }
-    delete $self->{_compression_cdict};
-    delete $self->{_decompression_ddict};
-    delete $self->{_compress_cache};
-    return;
-}
-
-sub set_compression_dictionary_file {
-    my ($self, $path) = @_;
-    if (defined $path) {
-        croak "compression_dictionary requires compression to be enabled"
-            unless defined $self->{+COMPRESSION};
-        $self->{+COMPRESSION_DICTIONARY_FILE} = $path;
-        delete $self->{+COMPRESSION_DICTIONARY};
-    }
-    else {
-        delete $self->{+COMPRESSION_DICTIONARY_FILE};
-    }
-    delete $self->{_compression_cdict};
-    delete $self->{_decompression_ddict};
-    delete $self->{_compress_cache};
-    return;
-}
-
-sub set_keep_compressed {
-    my ($self, $val) = @_;
-    $self->{+KEEP_COMPRESSED} = $val ? 1 : 0;
+# Turn the bytes of a message sent with SIZE_UTF8_FLAG back into the string the
+# writer had, stored as UTF-8 just as it was sent. Modifies the argument.
+sub _mark_utf8 {
+    utf8::decode($_[1]);
+    utf8::upgrade($_[1]);
     return;
 }
 
@@ -482,180 +410,145 @@ sub get_line_burst_or_data {
     my $self = shift;
     my %params = @_;
 
-    my $rh = $self->{+RH} // croak "Not a read handle";
+    $self->{+RH} // croak "Not a read handle";
+    croak "Not in mixed_data_mode" unless $self->{+MIXED_DATA_MODE};
 
-    my $prefix  = $self->{+BURST_PREFIX}  // croak "missing 'burst_prefix', not in mixed_data_mode";
-    my $postfix = $self->{+BURST_POSTFIX} // croak "missing 'burst_postfix', not in mixed_data_mode";
-    my $key     = $self->{+MESSAGE_KEY}   // croak "missing 'message_key', not in mixed_data_mode";
-
-    my $buffer = $self->{+MIXED_BUFFER} //= {
-        lines      => '',
-        burst      => '',
-        in_burst   => 0,
-        in_message => 0,
-        strip_term => 0,
-    };
-
-    my $peek;
+    my $buffer = $self->{+MIXED_BUFFER} //= {lines => ''};
 
     while (1) {
-        $self->throw_invalid('Incomplete message received before EOF')
-            if $self->_drained && (keys(%{$self->{+STATE}->{buffers}}) || keys (%{$self->{+STATE}->{parts}}));
-
-        if($buffer->{lines} || length($buffer->{lines})) {
-            # Look for a complete line
-            my ($line, $term);
-            ($line, $term, $buffer->{lines}) = split /(\r?\n|\r\n?)/, $buffer->{lines}, 2;
-
-            return (line => "${line}${term}") if $term;
-            return (line => $line) if $self->{+EOF} && !$self->{+IN_BUFFER_SIZE} && defined($line) && length($line);
-
-            $buffer->{lines} = $line;
-            $peek = $line if $params{peek_line} && defined($line) && length($line);
+        # An error is queued as soon as its frame is taken, so it is next in
+        # the stream. The one exception is unfinished line text before a
+        # frame cut off at EOF, which came first.
+        if ($self->{+STATE} && $self->{+STATE}->{errors}) {
+            return (line => substr($buffer->{lines}, 0, length($buffer->{lines}), ''))
+                if $self->{+EOF} && !$self->{+IN_BUFFER_SIZE} && length($buffer->{lines});
+            return (error => $self->_next_error);
         }
 
-        if ($buffer->{in_message}) {
-            my ($id, $message, $flagged) = $self->_extract_message(one_part_only => 1);
-
-            unless(defined $id) {
-                $self->throw_invalid('Incomplete burst data received before end of pipe')
-                    if $self->{+EOF} && !$self->{+IN_BUFFER_SIZE};
-
-                my $before = $self->{+IN_BUFFER_SIZE};
-                $self->fill_buffer;
-                next if $self->{+EOF} || $self->{+IN_BUFFER_SIZE} > $before;
-
-                # Not EOF and no new bytes arrived: another pass cannot make
-                # progress. Return empty so a non-blocking caller can wait and
-                # retry instead of spinning inside this call.
-                return;
+        # Everything before the next frame is line data.
+        if ($self->{+IN_BUFFER_SIZE}) {
+            my $at = index($self->{+IN_BUFFER}, FRAME_START);
+            $at = $self->{+IN_BUFFER_SIZE} if $at < 0;
+            if ($at) {
+                $buffer->{lines} .= substr($self->{+IN_BUFFER}, 0, $at, '');
+                $self->{+IN_BUFFER_SIZE} -= $at;
             }
-
-            $buffer->{strip_term}++;
-            $buffer->{in_message} = 0;
-            return $self->_mixed_message_result($message, $flagged) if defined $message;
         }
 
-        if ($buffer->{strip_term}) {
-            my $term = $self->_get_from_buffer(length($postfix), eof_invalid => 'EOF before message terminator') // return;
+        if (length($buffer->{lines})) {
+            # A line ends at \n, \r\n, or a lone \r. index and 4-arg substr
+            # keep this linear: split or a regex match would copy the rest of
+            # the buffer for every line.
+            my $nl  = index($buffer->{lines}, "\n");
+            my $cr  = index($nl < 0 ? $buffer->{lines} : substr($buffer->{lines}, 0, $nl), "\r");
+            my $end = ($cr >= 0 && $cr != $nl - 1) ? $cr + 1 : $nl + 1;
 
-            $self->throw_invalid("No message terminator") unless $term eq $postfix;
-            $buffer->{strip_term}--;
+            # A lone \r at the very end may be the first half of a \r\n split
+            # across reads, so wait for the next byte. Do not wait when a frame
+            # already follows it or no more data is coming.
+            $end = 0
+                if $cr + 1 == $end && $end == length($buffer->{lines})
+                && !$self->{+IN_BUFFER_SIZE} && !$self->{+EOF};
+
+            return (line => substr($buffer->{lines}, 0, $end, '')) if $end;
+
+            return (line => substr($buffer->{lines}, 0, length($buffer->{lines}), ''))
+                if $self->{+EOF} && !$self->{+IN_BUFFER_SIZE};
         }
 
-        if ($buffer->{in_burst}) {
-            # undef here means a non-blocking read found nothing (EOF throws);
-            # looping again cannot make progress.
-            my $first = $self->_peek_from_buffer(1, eof_invalid => 'Incomplete burst data received before end of pipe');
-            unless (defined $first) {
-                return (peek => $peek) if $peek;
-                return;
-            }
-
-            # Only the first byte of a burst can be the message key; later
-            # reads continuing a burst are data.
-            if ($first eq $key && !length($buffer->{burst} // '')) {
-                # Fast path: the whole part (key, header, payload, postfix) is
-                # already buffered, so take it in one step.
-                if (my @part = $self->_take_part(length($key), $postfix)) {
-                    $buffer->{in_burst} = 0;
-                    my ($message, $flagged) = $self->_assemble(@part);
-                    next unless defined $message;
-                    return $self->_mixed_message_result($message, $flagged);
-                }
-
-                $self->_get_from_buffer(1); # Strip the key
-                $buffer->{in_message} = 1;
-                $buffer->{in_burst} = 0;
-                next;
-            }
-
-            # Consume with index + 4-arg substr: chopping the front of a
-            # string is O(1) in perl, while split would copy the remainder of
-            # the buffer every time, making a large buffer quadratic.
-            $buffer->{burst} //= '';
-            my $term;
-            my $at = index($self->{+IN_BUFFER}, $postfix);
-            if ($at < 0) {
-                # Keep a possible partial postfix at the end of the buffer so
-                # a multi-byte postfix split across reads is still found.
-                my $keep = _partial_suffix($self->{+IN_BUFFER}, $postfix);
-                my $take = length($self->{+IN_BUFFER}) - $keep;
-                $buffer->{burst} .= substr($self->{+IN_BUFFER}, 0, $take, '') if $take;
-            }
-            else {
-                $buffer->{burst} .= substr($self->{+IN_BUFFER}, 0, $at, '') if $at;
-                $term = substr($self->{+IN_BUFFER}, 0, length($postfix), '');
-            }
-
-            if (defined $term) {
-                $self->{+IN_BUFFER_SIZE} = length($self->{+IN_BUFFER});
-                $buffer->{in_burst} = 0;
-                my $compressed = delete $buffer->{burst};
-                if ($self->_compress_all) {
-                    my $decompressed = $self->_decompress($compressed);
-                    return (burst => $decompressed, compressed => $compressed)
-                        if $self->{+KEEP_COMPRESSED};
-                    return (burst => $decompressed);
-                }
-                return (burst => $compressed);
-            }
-
-            # The rest of the burst is not here yet. Read more and stay in the
-            # burst; falling through would treat the next read as line data.
-            $self->{+IN_BUFFER_SIZE} = length($self->{+IN_BUFFER});
-            $self->throw_invalid('Incomplete burst data received before end of pipe') if $self->{+EOF};
-            next if $self->fill_buffer;
-            $self->throw_invalid('Incomplete burst data received before end of pipe') if $self->{+EOF};
-            return (peek => $peek) if $peek;
-            return;
+        if ($self->{+IN_BUFFER_SIZE}) {
+            my $got = $self->_take_frame($buffer);
+            return @$got if ref $got;
+            next if $got;
         }
 
-        # A held partial prefix (see below) counts as an empty buffer: it
-        # cannot be classified until more data arrives.
-        my $held = $buffer->{held_prefix} && $self->{+IN_BUFFER_SIZE};
-        unless (($self->{+IN_BUFFER_SIZE} && !$held) || $self->fill_buffer()) {
-            return (peek => $peek) if $peek && !$self->{+EOF};
+        next if $self->fill_buffer;
+        next if $self->{+STATE} && $self->{+STATE}->{errors};    # a timeout
 
-            return unless $self->{+EOF};
+        # At EOF, _take_frame and the line code above always make progress.
+        next if $self->{+EOF} && ($self->{+IN_BUFFER_SIZE} || length($buffer->{lines}));
+        next if $self->{+EOF} && $self->_report_eof;
 
-            if ($held) {
-                # No more data is coming, so the held bytes are line data.
-                $buffer->{lines} .= $self->{+IN_BUFFER};
-                $self->{+IN_BUFFER}      = '';
-                $self->{+IN_BUFFER_SIZE} = 0;
-                $buffer->{held_prefix}   = 0;
-                next;
-            }
-
-            # Do at least one more iteration after EOF
-            return if $buffer->{+EOF}++;
-
-            # But do not try to split the empty buffer
-            next;
-        }
-        $buffer->{held_prefix} = 0;
-
-        # Look for the start of a burst, anything before a burst is line data
-        my $at = index($self->{+IN_BUFFER}, $prefix);
-        if ($at < 0) {
-            # Hold back a possible partial prefix at the end of the buffer so
-            # a multi-byte prefix split across reads is still found.
-            my $keep = _partial_suffix($self->{+IN_BUFFER}, $prefix);
-            my $take = length($self->{+IN_BUFFER}) - $keep;
-            $buffer->{lines} .= substr($self->{+IN_BUFFER}, 0, $take, '') if $take;
-            $self->{+IN_BUFFER_SIZE} = length($self->{+IN_BUFFER});
-            $buffer->{held_prefix}   = $self->{+IN_BUFFER_SIZE} ? 1 : 0;
-        }
-        else {
-            $buffer->{lines} .= substr($self->{+IN_BUFFER}, 0, $at, '') if $at;
-            $buffer->{in_burst} = substr($self->{+IN_BUFFER}, 0, length($prefix), '');
-            $self->{+IN_BUFFER_SIZE} = length($self->{+IN_BUFFER});
-        }
+        return (peek => $buffer->{lines}) if $params{peek_line} && length($buffer->{lines});
+        return;
     }
 }
 
-# This is a heavily modified version of a pattern suggested on stack-overflow
+# Take the frame at the front of the input buffer, which starts with
+# FRAME_START. Returns [burst => $data] or [message => $data] for a burst or
+# a finished message, 1 for other progress, and 0 when the rest of the frame
+# has not arrived. At EOF it never returns 0: a frame cut short is reported
+# as an error. A FRAME_START that starts no frame, or whose header fails
+# _frame_ok(), is line data.
+sub _take_frame {
+    my ($self, $buffer) = @_;
+
+    my $have = $self->{+IN_BUFFER_SIZE};
+    my $type = $have > 1 ? substr($self->{+IN_BUFFER}, 1, 1) : '';
+    my $head = $type eq FRAME_BURST ? BURST_HEAD : $type eq FRAME_MESSAGE ? MESSAGE_HEAD : 0;
+
+    if ($head) {
+        # A real frame is one atomic write, so a header cut short at EOF was
+        # printed text.
+        return 0 if $have < $head && !$self->{+EOF};
+        $type = 'not a frame' unless $have >= $head && _frame_ok($self->{+IN_BUFFER}, $type);
+    }
+
+    if ($type eq FRAME_BURST) {
+        my $size = unpack('x2 n', $self->{+IN_BUFFER});
+        if ($have >= BURST_HEAD + $size) {
+            substr($self->{+IN_BUFFER}, 0, BURST_HEAD, '');
+            $self->{+IN_BUFFER_SIZE} -= BURST_HEAD + $size;
+            return [burst => substr($self->{+IN_BUFFER}, 0, $size, '')];
+        }
+        return 0 unless $self->{+EOF};
+        my $bytes = $self->_take_rest;
+        $self->_queue_error(reason => 'the pipe closed partway through a burst', partial => substr($bytes, BURST_HEAD));
+        return 1;
+    }
+
+    if ($type eq FRAME_MESSAGE) {
+        my @part = $self->_take_part(2, MESSAGE_HEAD);
+        unless (@part) {
+            return 0 unless $self->{+EOF};
+            $self->_truncated(2, MESSAGE_HEAD);
+            return 1;
+        }
+        my ($message, $flags) = $self->_assemble(@part);
+        return 1 unless defined $message;
+        $self->_mark_utf8($message) if $flags & SIZE_UTF8_FLAG;
+        return [message => $message];
+    }
+
+    # Not a frame, or the type byte has not arrived yet.
+    return 0 unless length($type) || $self->{+EOF};
+    $buffer->{lines} .= substr($self->{+IN_BUFFER}, 0, 1, '');
+    $self->{+IN_BUFFER_SIZE}--;
+    return 1;
+}
+
+# True when the $type frame header at the start of the buffer could have come
+# from a writer: its length fits in one atomic write, and its check matches.
+sub _frame_ok {
+    my $type = $_[1];
+
+    if ($type eq FRAME_BURST) {
+        my ($size, $check) = unpack('x2 n N', $_[0]);
+        return $size + BURST_HEAD <= PIPE_BUF && $check == ($size ^ FRAME_CHECK);
+    }
+
+    my ($sum, $size, $check) = unpack('x2 %32N4 X4 L N', $_[0]);
+    return ($size & SIZE_MASK) <= PIPE_BUF - MESSAGE_HEAD && $check == ($sum ^ FRAME_CHECK);
+}
+
+# The start of a mixed data mode message part: FRAME_START, the type, the
+# 16-byte $header, and the check of that header.
+sub _message_head {
+    my ($header) = @_;
+    return FRAME_START . FRAME_MESSAGE . $header . pack('N', unpack('%32N4', $header) ^ FRAME_CHECK);
+}
+
+# This is a heavily modified version of a pattern suggested on Stack Overflow
 # and also used in Win32::PowerShell::IPC.
 my $peek_named_pipe;
 sub _win32_pipe_ready {
@@ -688,7 +581,7 @@ sub _win32_set_pipe_state {
     $set_named_pipe_handle_state //= Win32::API->new("kernel32", 'SetNamedPipeHandleState', 'NPPP', 'N')
         || die "Can't load SetNamedPipeHandleState from kernel32.dll";
 
-    # Block or non-block?
+    # PIPE_WAIT is 0, PIPE_NOWAIT is 1.
     my $lpmode = $state ? pack('L', 0x00000000) : pack('L', 0x00000001);
 
     my $ret = $set_named_pipe_handle_state->Call($wh, $lpmode, +0, +0);
@@ -764,8 +657,8 @@ sub resize {
     return unless defined &Fcntl::F_SETPIPE_SZ;
     my $fh = $self->{+WH} // $self->{+RH};
 
-    # Force numeric: fcntl(F_SETPIPE_SZ, $string) is interpreted as
-    # buffer-mode and silently fails with EINVAL.
+    # Force numeric. fcntl(F_SETPIPE_SZ) takes a string as a buffer and fails
+    # with EINVAL.
     fcntl($fh, Fcntl::F_SETPIPE_SZ(), $size + 0);
 }
 
@@ -777,10 +670,8 @@ sub max_size {
     open(my $max, '<', '/proc/sys/fs/pipe-max-size') or return $ONE_MB;
     chomp(my $val = <$max>);
     close($max);
-    # Force numeric. <$max> returns a string; passing it to
-    # fcntl(F_SETPIPE_SZ) directly triggers the same EINVAL bug
-    # resize() guards against. Numify here so any caller of
-    # max_size() that hands the result to fcntl gets an int.
+    # Force numeric. Callers may pass this to fcntl(F_SETPIPE_SZ), which takes
+    # a string as a buffer and fails with EINVAL.
     return ($val + 0) || $ONE_MB;
 }
 
@@ -859,49 +750,38 @@ sub close {
     return;
 }
 
-my $psize = 16; # 32bit pid, 32bit tid, 32 bit size, 32 bit int part id;
-my $dsize = PIPE_BUF - $psize;
-
-sub delimiter_size {
-    return $_[0]->{+DELIMITER_SIZE} if defined $_[0]->{+DELIMITER_SIZE};
-    return $_[0]->{+DELIMITER_SIZE} //= bytes::length($_[0]->{+BURST_PREFIX} // '') + bytes::length($_[0]->{+BURST_POSTFIX} // '');
-}
-
-# The typical fits_in_burst() then write_burst() sequence would compress the
-# same payload twice; remember the last result.
-sub _compress_cached {
+# The bytes write_burst() sends for $data, or undef when they do not fit in
+# one atomic write.
+sub _burst_frame {
     my ($self, $data) = @_;
 
-    my $cache = $self->{_compress_cache};
-    return $cache->[1] if $cache && $cache->[0] eq $data;
+    # Send the bytes the string is stored as. There is no header to mark a
+    # UTF-8 string, so the reader gets the bytes.
+    $data = "$data" if ref $data;
+    utf8::encode($data) if utf8::is_utf8($data);
 
-    my $out = $self->_compress($data);
-    $self->{_compress_cache} = [$data, $out];
-    return $out;
+    my $size = length($data);
+    return $size <= PIPE_BUF ? $data : undef unless $self->{+MIXED_DATA_MODE};
+
+    return undef if $size > MAX_BURST || $size + BURST_HEAD > PIPE_BUF;
+    return FRAME_START . FRAME_BURST . pack('nN', $size, $size ^ FRAME_CHECK) . $data;
 }
 
 sub fits_in_burst {
     my $self = shift;
-    my ($data) = @_;
-
-    $data = $self->_compress_cached($data) if $self->_compress_all;
-
-    my $size = bytes::length($data) + ($self->{+DELIMITER_SIZE} // $self->delimiter_size);
-    return undef unless $size <= PIPE_BUF;
-
-    return $size;
+    my $frame = $self->_burst_frame(@_) // return undef;
+    return length($frame);
 }
 
 sub write_burst {
     my $self = shift;
-    my ($data) = @_;
+    croak "write_burst requires defined data" unless defined $_[0];
+    my $frame = $self->_burst_frame(@_) // return undef;
 
-    $data = $self->_compress_cached($data) if $self->_compress_all;
+    $self->_check_writable;
+    return 1 unless length($frame);    # an empty plain burst sends nothing
 
-    my $size = bytes::length($data) + ($self->{+DELIMITER_SIZE} // $self->delimiter_size);
-    return undef unless $size <= PIPE_BUF;
-
-    push @{$self->{+OUT_BUFFER} //= []} => [$data, $size];
+    push @{$self->_out_queue(_get_tid())} => $frame;
     $self->flush();
 
     return 1;
@@ -917,8 +797,7 @@ sub DESTROY {
 sub pending_output {
     my $self = shift;
     my $buffer = $self->{+OUT_BUFFER} or return 0;
-    return 0 unless @$buffer;
-    return 1;
+    return @$buffer ? 1 : 0;
 }
 
 sub flush {
@@ -943,16 +822,12 @@ sub flush {
 
 sub _write_burst {
     my $self = shift;
-    my ($data, $size) = @_;
+    my ($data) = @_;
+    my $size = length($data);
 
     my $wh = $self->{+WH} or croak "Cannot call write on a pipe reader";
 
     croak "Disconnected pipe" if $self->{+HIT_EPIPE};
-
-    my $prefix  = $self->{+BURST_PREFIX}  // '';
-    my $postfix = $self->{+BURST_POSTFIX} // '';
-
-    $data = "${prefix}${data}${postfix}" if length($prefix) || length($postfix);
 
     my $wrote;
     SWRITE: {
@@ -965,7 +840,7 @@ sub _write_burst {
                 delete $self->{+OUT_BUFFER};
                 croak "Disconnected pipe";
             }
-            return undef if $NONBLOCK_ERRNO{0 + $!} || (IS_WIN32 && $! == 28);    # NON-BLOCKING
+            return undef if $NONBLOCK_ERRNO{0 + $!} || (IS_WIN32 && $! == 28);    # Non-blocking, pipe full
             redo SWRITE if $RETRY_ERRNO{0 + $!};
             $self->throw_invalid("syswrite failed: $!");
         }
@@ -1047,50 +922,63 @@ sub write_message {
     return $parts;
 }
 
-# Fast path: take one whole message part off the front of the buffer in a
-# single step, but only if all of it is already there:
-#   $lead bytes (the message key in mixed mode), the 16 byte header, the
-#   payload, then $trail (the burst postfix in mixed mode).
-# Returns ($pid, $tid, $id, $flagged, $data), or nothing (buffer untouched)
-# when the part is incomplete or malformed; the slower step-by-step path then
-# handles it, including partial reads and EOF errors.
+# Take one whole message part off the front of the buffer, but only if all of
+# it is already there: $lead bytes (the frame start and type in mixed mode),
+# the 16 byte header, the check in mixed mode, then the payload. $skip is the
+# number of bytes before the payload. Returns ($pid, $tid, $id, $flags,
+# $data), or nothing (buffer untouched) when the part is incomplete.
 sub _take_part {
-    my ($self, $lead, $trail) = @_;
+    my ($self, $lead, $skip) = @_;
 
     my $have = $self->{+IN_BUFFER_SIZE} or return;
-    return if $have < $lead + $psize;
+    return if $have < $skip;
 
     my ($pid, $tid, $id, $size) = $lead
         ? unpack("x$lead l2L2", $self->{+IN_BUFFER})
         : unpack('l2L2', $self->{+IN_BUFFER});
-    my $flagged = $size & SIZE_COMPRESSED_FLAG ? 1 : 0;
+    my $flags = $size & (SIZE_UTF8_FLAG | SIZE_CONT_FLAG);
     $size &= SIZE_MASK;
 
-    my $tlen  = defined($trail) ? length($trail) : 0;
-    my $total = $lead + $psize + $size + $tlen;
-    return if $have < $total;
-    return if $tlen && substr($self->{+IN_BUFFER}, $total - $tlen, $tlen) ne $trail;
+    # Plain mode has no frame marker to find the next part by, so a size no
+    # writer could have sent means the stream is misaligned for good.
+    $self->throw_invalid("Impossible message part size $size, the stream is misaligned")
+        if $size > PIPE_BUF - $skip;
 
-    substr($self->{+IN_BUFFER}, 0, $lead + $psize, '');
+    my $total = $skip + $size;
+    return if $have < $total;
+
+    substr($self->{+IN_BUFFER}, 0, $skip, '');
     my $data = substr($self->{+IN_BUFFER}, 0, $size, '');
-    substr($self->{+IN_BUFFER}, 0, $tlen, '') if $tlen;
     $self->{+IN_BUFFER_SIZE} = $have - $total;
 
-    return ($pid, $tid, $id, $flagged, $data);
+    return ($pid, $tid, $id, $flags, $data);
 }
 
-# Add one part to the reassembly state. Returns ($message, $flagged) once the
-# final part (id 0) arrives, nothing before that. A single-part message with no
-# earlier parts pending skips the bookkeeping entirely.
+# Add one part to the reassembly state. Returns ($message, $flags, $parts)
+# once the final part (id 0) arrives, nothing before that. $parts lists the
+# part ids received, and is undef for a single-part message with no earlier
+# parts pending, which skips the bookkeeping entirely. A message that cannot
+# be completed is queued as an error instead.
 sub _assemble {
-    my ($self, $pid, $tid, $id, $flagged, $data) = @_;
+    my ($self, $pid, $tid, $id, $flags, $data) = @_;
 
-    my $state = $self->{+STATE} //= {};
-    my $tag   = "$pid:$tid";
+    my $state   = $self->{+STATE} //= {};
+    my $buffers = $state->{buffers};
+    return ($data, $flags) if $id == 0 && !($flags & SIZE_CONT_FLAG) && !($buffers && %$buffers);
 
-    return ($data, $flagged) if $id == 0 && !($state->{buffers} && exists $state->{buffers}->{$tag});
+    my $tag     = "$pid:$tid";
+    my $pending = $buffers && exists $buffers->{$tag};
+
+    if ($flags & SIZE_CONT_FLAG) {
+        $state->{orphans}->{$tag} = 1 unless $pending;
+    }
+    elsif ($pending) {
+        $self->_lose_partial($tag, 'the writer started another message before finishing this one');
+    }
 
     push @{$state->{parts}->{$tag} //= []} => $id;
+    # Append in place. Rebuilding the string per part is quadratic in message
+    # size.
     $state->{buffers}->{$tag} .= $data;
     return unless $id == 0;
 
@@ -1102,7 +990,7 @@ sub read_message {
     my $self = shift;
     my %params = @_;
 
-    my ($id, $out, $flagged) = $self->_extract_message(%params);
+    my ($id, $out, $flags) = $self->_extract_message(%params);
 
     return unless defined $id;
 
@@ -1118,51 +1006,31 @@ sub _extract_message {
     my $self   = shift;
     my %params = @_;
 
-    my $state = $self->{+STATE} //= {};
-
     while (1) {
-        # Whole part already buffered: take it in one step. (debug wants the
-        # per-message part list, so it always uses the step-by-step path.)
-        if (!$state->{key} && !$params{debug} && (my @part = $self->_take_part(0))) {
-            my $id = $part[2];
-            my ($message, $flagged) = $self->_assemble(@part);
-            return ($id, $message, $flagged) if $id == 0;
-            return ($id, undef) if $params{one_part_only};
-            next;
+        croak $self->_error_string($self->_next_error) if $self->{+STATE} && $self->{+STATE}->{errors};
+
+        # Take a part only once all of it is buffered. Until then its header
+        # stays in the buffer, so nothing is held in state between calls.
+        # When the part is incomplete, one read usually brings the rest.
+        my @part = $self->_take_part(0, $psize);
+        unless (@part) {
+            next if $self->fill_buffer;
+            next if $self->{+STATE} && $self->{+STATE}->{errors};    # a timeout
+
+            # Nothing more came: EOF, or a non-blocking read found nothing. At
+            # EOF, leftover bytes are a part that was cut short, and messages
+            # still being assembled will never finish. Report them rather than
+            # look like a clean EOF.
+            return unless $self->{+EOF};
+            $self->_truncated(0, $psize) if $self->{+IN_BUFFER_SIZE};
+            next if $self->_report_eof;
+            return;
         }
 
-        unless ($state->{key}) {
-            my $key_bytes = $self->_get_from_buffer($psize);
-            unless (defined($key_bytes) && length($key_bytes)) {
-                # Leftover bytes smaller than a header at EOF mean a writer
-                # died mid-message; a plain return here would look like a
-                # clean EOF and silently drop data.
-                $self->throw_invalid("EOF inside message header (truncated message)")
-                    if $self->{+EOF} && $self->{+IN_BUFFER_SIZE};
-                return;
-            }
+        my ($pid, $tid, $id) = @part;
+        my ($message, $flags, $parts) = $self->_assemble(@part);
 
-            my %key;
-            @key{qw/pid tid id size/} = unpack('l2L2', $key_bytes);
-            $key{compressed} = $key{size} & SIZE_COMPRESSED_FLAG ? 1 : 0;
-            $key{size} &= SIZE_MASK;
-            $state->{key} = \%key;
-        }
-
-        my $key = $state->{key};
-
-        my $data = $self->_get_from_buffer($key->{size}, eof_invalid => "EOF before end of message") // return;
-
-        my $id   = $key->{id};
-        my $tag  = join ':' => @{$key}{qw/pid tid/};
-        push @{$state->{parts}->{$tag} //= []} => $id;
-        # Append in place; rebuilding the string per part is quadratic in
-        # message size.
-        $state->{buffers}->{$tag} .= $data;
-
-        delete $state->{key};
-
-        unless ($id == 0) {
+        unless (defined $message) {
             return ($id, undef) if $params{one_part_only};
             next;
         }

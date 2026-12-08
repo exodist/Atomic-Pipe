@@ -1,6 +1,10 @@
 use Test2::V0;
 use Atomic::Pipe;
 
+# The first 8 bytes of a mixed data mode burst holding $size bytes of data:
+# frame start, type, length and check.
+sub burst_head { my ($size) = @_; "\x0E\x11" . pack('nN', $size, $size ^ Atomic::Pipe::FRAME_CHECK()) }
+
 # get_line_burst_or_data must never spin inside a single call. A message
 # truncated by EOF must throw (poisoned pipe), and a message still in flight
 # on a non-blocking pipe must return empty so the caller can select() and
@@ -18,8 +22,8 @@ my $wire = do {
 };
 ok(length($wire) > 100, "captured the on-wire form of a 100-byte message");
 
-# Cut mid-payload: past the prefix+key+header (18 bytes) but well short of
-# the end.
+# Cut mid-payload: past the frame start, type, header and check (22 bytes)
+# but well short of the end.
 my $cut = 30;
 
 # A single call that used to hang; the alarm turns a regression into a test
@@ -43,6 +47,17 @@ subtest truncated_message_at_eof_throws => sub {
     my ($err) = one_call($r);
     unlike($err, qr/DEADLINE/, "the call returned instead of spinning");
     like($err, qr/invalid state/i, "a message truncated by EOF throws");
+};
+
+subtest 'a frame head cut off at EOF is line text' => sub {
+    my ($r, $w) = Atomic::Pipe->pair(mixed_data_mode => 1);
+    syswrite($w->wh, "ab\x0E\x11\x00") or die "syswrite: $!";
+    $w->close;
+
+    my (undef, @line) = one_call($r);
+    is(\@line, [line => "ab\x0E\x11\x00"], "a real frame head is never cut short, so this is text");
+    my (undef, @rest) = one_call($r);
+    is(\@rest, [], "then EOF");
 };
 
 subtest partial_message_pre_eof_returns_empty => sub {
