@@ -90,15 +90,10 @@ for my $use_select (io_select_modes()) {
             $w->write_message("aa" x PIPE_BUF);
         }
 
-        # Cygwin pipes don't report a saturated write end via select() the way
-        # Linux/BSD do, so we can't reliably observe "pipe full" there. The
-        # blocking-drain behavior below is still exercised; only the fullness
-        # probe is skipped.
-        SKIP: {
-            skip "cygwin select() does not report pipe-full reliably", 1
-                if $^O eq 'cygwin';
-            ok(!can_write_now($w->wh), "OS pipe is full; a blocking write would block");
-        }
+        # A part that does not fit was queued. Ask that, not select(): some
+        # systems (Haiku, Cygwin) report a pipe writable while less than a
+        # whole part fits, and Atomic::Pipe never asks select() before writing.
+        ok($w->pending_output, "the pipe is full, so non-blocking writes were queued");
 
         $w->blocking(1);
         sync_signal($sync->{to_worker_w});

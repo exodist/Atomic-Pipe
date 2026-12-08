@@ -86,12 +86,4 @@ sub can_read_now {
     return $n && $n > 0;
 }
 
-sub can_write_now {
-    my ($fh) = @_;
-    my $win = '';
-    vec($win, fileno($fh), 1) = 1;
-    my $n = select(undef, my $wout = $win, undef, 0);
-    return $n && $n > 0;
-}
-
 1;

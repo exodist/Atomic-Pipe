@@ -19,9 +19,9 @@ BEGIN {
 use Carp qw/croak confess/;
 use Config qw/%Config/;
 use List::Util qw/min/;
-use Scalar::Util qw/blessed/;
+use Scalar::Util();
 
-use Errno qw/EINTR EAGAIN EPIPE/;
+use Errno qw/EINTR EAGAIN EPIPE ENOTSOCK/;
 my (%RETRY_ERRNO, %NONBLOCK_ERRNO);
 BEGIN {
     %RETRY_ERRNO = (EINTR() => 1);
@@ -74,12 +74,25 @@ BEGIN {
 
     if ($^O eq 'MSWin32') {
         local $@;
-        eval { require Win32::API;     1 } or die "non-blocking on windows requires Win32::API please install it.\n$@";
-        eval { require Win32API::File; 1 } or die "non-blocking on windows requires Win32API::File please install it.\n$@";
+        eval { require Win32::API;     1 } or die "Atomic::Pipe on Windows requires Win32::API, please install it.\n$@";
+        eval { require Win32API::File; 1 } or die "Atomic::Pipe on Windows requires Win32API::File, please install it.\n$@";
         *IS_WIN32 = sub() { 1 };
     }
     else {
         *IS_WIN32 = sub() { 0 };
+    }
+
+    # GNU/Hurd's blocking pipe writes are not atomic once the pipe is nearly
+    # full, but a non-blocking send() is. See _write_burst().
+    if ($^O eq 'gnu') {
+        require Socket;
+        my $flag = Socket::MSG_DONTWAIT();
+        *IS_HURD      = sub() { 1 };
+        *MSG_DONTWAIT = sub() { $flag };
+    }
+    else {
+        *IS_HURD      = sub() { 0 };
+        *MSG_DONTWAIT = sub() { 0 };
     }
 }
 
@@ -89,6 +102,7 @@ use constant WH             => 'wh';
 use constant EOF            => 'eof';
 use constant STATE          => 'state';
 use constant OUT_BUFFER     => 'out_buffer';
+use constant OUT_OWNER      => 'out_owner';
 use constant IN_BUFFER      => 'in_buffer';
 use constant IN_BUFFER_SIZE => 'in_buffer_size';
 use constant READ_BLOCKING  => 'read_blocking';
@@ -226,25 +240,29 @@ sub eof {
 
     $self->throw_invalid() if $self->{+INVALID_STATE};
 
+    # Anything buffered means not EOF, and reading first would make a blocking
+    # reader wait for more data while it already has some.
+    return 0 if $self->_buffered;
     return 0 if $self->fill_buffer;
-    return $self->_drained;
+    return $self->{+EOF} ? 1 : 0;
 }
 
-# Same answer as eof() but without reading more data. Internal loops must use
-# this: eof() pulls another read into in_buffer on every call, so calling it
-# per pass drains the whole pipe into memory.
-sub _drained {
+# True when data, a message being assembled, or an unreported error is
+# waiting in the buffers.
+sub _buffered {
     my $self = shift;
 
-    return 0 unless $self->{+EOF};
-    return 0 if $self->{+IN_BUFFER_SIZE};
+    return 1 if $self->{+IN_BUFFER_SIZE};
 
-    if (my $buffer = $self->{+MIXED_BUFFER}) {
-        return 0 if defined($buffer->{lines}) && length($buffer->{lines});
-        return 0 if defined($buffer->{burst}) && length($buffer->{burst});
+    if (my $state = $self->{+STATE}) {
+        return 1 if $state->{errors};
+        return 1 if $state->{buffers} && %{$state->{buffers}};
     }
 
-    return 1;
+    my $buffer = $self->{+MIXED_BUFFER};
+    return 1 if $buffer && length($buffer->{lines});
+
+    return 0;
 }
 
 sub _fh_mode {
@@ -282,7 +300,7 @@ sub read_fifo {
     my $class = shift;
     my ($fifo, %params) = @_;
 
-    $class->_check_params(%params);
+    $class->_check_params(\%params);
     croak "File '$fifo' is not a pipe (-p check)" unless -p $fifo;
 
     open(my $fh, '+<', $fifo) or die "Could not open fifo ($fifo) for reading: $!";
@@ -295,7 +313,7 @@ sub write_fifo {
     my $class = shift;
     my ($fifo, %params) = @_;
 
-    $class->_check_params(%params);
+    $class->_check_params(\%params);
     croak "File '$fifo' is not a pipe (-p check)" unless -p $fifo;
 
     open(my $fh, '>', $fifo) or die "Could not open fifo ($fifo) for writing: $!";
@@ -313,12 +331,12 @@ sub from_fh {
     my $ifh = shift;
     my %params = @_;
 
-    $class->_check_params(%params);
+    $class->_check_params(\%params);
 
     croak "Filehandle is not a pipe (-p check)" unless -p $ifh;
 
     $mode //= $class->_fh_mode($ifh) // croak "Could not determine filehandle mode, please specify '>&' or '<&'";
-    my $dir = $class->_mode_to_dir($mode) // croak "Invalid mode: $mode";
+    my $dir = $MODE_TO_DIR{$mode} // croak "Invalid mode: $mode";
 
     open(my $fh, $mode, $ifh) or croak "Could not clone ($mode) filehandle: $!";
     binmode($fh);
@@ -330,9 +348,9 @@ sub from_fd {
     my $class = shift;
     my ($mode, $fd, %params) = @_;
 
-    $class->_check_params(%params);
+    $class->_check_params(\%params);
 
-    my $dir = $class->_mode_to_dir($mode) // croak "Invalid mode: $mode";
+    my $dir = $MODE_TO_DIR{$mode} // croak "Invalid mode: $mode";
     open(my $fh, $mode, $fd) or croak "Could not open ($mode) fd$fd: $!";
 
     croak "Filehandle is not a pipe (-p check)" unless -p $fh;
@@ -352,6 +370,12 @@ sub _new_from_params {
     my $self = bless({%$params, @handles}, $class);
     $self->set_mixed_data_mode() if $mixed;
 
+    # Each end takes its own option and ignores the other, so pair() can pass
+    # both to both. After mixed mode, which makes a reader non-blocking.
+    $self->read_blocking($rb)  if defined($rb) && $self->{+RH};
+    $self->write_blocking($wb) if defined($wb) && $self->{+WH};
+    $self->partial_timeout($pt) if defined($pt) && $self->{+RH};
+
     return $self;
 }
 
@@ -359,7 +383,7 @@ sub new {
     my $class = shift;
     my (%params) = @_;
 
-    $class->_check_params(%params);
+    $class->_check_params(\%params);
 
     my ($rh, $wh);
     pipe($rh, $wh) or die "Could not create pipe: $!";
@@ -374,7 +398,7 @@ sub pair {
     my $class = shift;
     my (%params) = @_;
 
-    $class->_check_params(%params);
+    $class->_check_params(\%params);
 
     my ($rh, $wh);
     pipe($rh, $wh) or die "Could not create pipe: $!";
@@ -599,26 +623,26 @@ sub read_blocking {
         $rh->blocking(@_);
     }
 
-    return $self->{+READ_BLOCKING};
+    return $self->{+READ_BLOCKING} // 1;
 }
 
 sub write_blocking {
     my $self = shift;
     my $wh   = $self->{+WH} or croak "Not a writer";
 
-    return $self->{+WRITE_BLOCKING} unless @_;
+    return $self->{+WRITE_BLOCKING} // 1 unless @_;
 
     my ($val) = @_;
     $self->{+WRITE_BLOCKING} = $val;
 
     if (IS_WIN32) {
-        $self->_win32_set_pipe_state(@_) if @_;
+        $self->_win32_set_pipe_state($val);
     }
     else {
-        my $flags = fcntl($wh, &Fcntl::F_GETFL, 0);    # Get the current flags
+        my $flags = fcntl($wh, &Fcntl::F_GETFL, 0);
         die $! unless defined $flags;
-        if   ($val) { $flags &= ~&Fcntl::O_NONBLOCK }  # Clear O_NONBLOCK
-        else        { $flags |= &Fcntl::O_NONBLOCK }   # Set O_NONBLOCK
+        if   ($val) { $flags &= ~&Fcntl::O_NONBLOCK }
+        else        { $flags |= &Fcntl::O_NONBLOCK }
         fcntl($wh, &Fcntl::F_SETFL, $flags) || die $!;
     }
 
@@ -653,6 +677,11 @@ sub size {
 sub resize {
     my $self = shift;
     my ($size) = @_;
+
+    # The kernel takes an int, so a larger value would wrap and shrink the
+    # pipe while reporting success.
+    croak "Invalid pipe size: " . ($size // 'undef')
+        unless defined($size) && $size =~ m/\A[0-9]+\z/ && $size > 0 && $size <= 2**31 - 1;
 
     return unless defined &Fcntl::F_SETPIPE_SZ;
     my $fh = $self->{+WH} // $self->{+RH};
@@ -696,16 +725,23 @@ sub is_writer {
 
 sub clone_writer {
     my $self = shift;
-    my $class = blessed($self);
     open(my $fh, '>&:raw', $self->{+WH}) or die "Could not clone filehandle: $!";
-    return bless({WH() => $fh}, $class);
+    return $self->_clone(WH() => $fh);
 }
 
 sub clone_reader {
     my $self = shift;
-    my $class = blessed($self);
     open(my $fh, '<&:raw', $self->{+RH}) or die "Could not clone filehandle: $!";
-    return bless({RH() => $fh}, $class);
+    return $self->_clone(RH() => $fh);
+}
+
+# A new object on the cloned handle, with this object's settings. The handles
+# share their blocking flag, so the clone copies the blocking setting rather
+# than changing it.
+sub _clone {
+    my $self = shift;
+    my @keys = (READ_SIZE(), USE_IO_SELECT(), MIXED_DATA_MODE(), READ_BLOCKING(), WRITE_BLOCKING(), PARTIAL_TIMEOUT());
+    return bless({@_, map { exists($self->{$_}) ? ($_ => $self->{$_}) : () } @keys}, ref($self));
 }
 
 sub writer {
@@ -806,13 +842,28 @@ sub flush {
     my $blocking = $params{blocking} // $self->{+WRITE_BLOCKING} // 1;
 
     my $buffer = $self->{+OUT_BUFFER} // return;
+    $buffer = $self->_out_queue(_get_tid()) if @$buffer;
+
+    # A signal handler that writes to this pipe while a flush is blocked would
+    # otherwise send the head entry a second time and drop the next one. Its
+    # parts stay queued, and this loop sends them in order.
+    return if $self->{_flushing};
+    local $self->{_flushing} = 1;
 
     while (@$buffer) {
-        my $set = $buffer->[0];
-        my $got = $self->_write_burst(@$set);
+        my $got = $self->_write_burst($buffer->[0]);
 
         return unless $blocking || defined $got;
-        next unless defined $got;
+
+        unless (defined $got) {
+            # On Hurd every part goes out with a non-blocking send(), so wait
+            # for the reader to make room instead of spinning.
+            if (IS_HURD) {
+                require Time::HiRes;
+                Time::HiRes::sleep(0.001);
+            }
+            next;
+        }
 
         shift @$buffer;
     }
@@ -831,7 +882,14 @@ sub _write_burst {
 
     my $wrote;
     SWRITE: {
-        $wrote = syswrite($wh, $data, $size);
+        if (IS_HURD) {
+            # A named FIFO is not a socket, so it gets a plain write.
+            $wrote = send($wh, $data, MSG_DONTWAIT);
+            $wrote = syswrite($wh, $data, $size) if !defined($wrote) && $! == ENOTSOCK;
+        }
+        else {
+            $wrote = syswrite($wh, $data, $size);
+        }
 
         # $! is only meaningful when syswrite fails.
         unless (defined $wrote) {
@@ -853,68 +911,76 @@ sub _write_burst {
     return $wrote;
 }
 
-sub _adjusted_dsize {
+# Croak before anything is queued, so a write that cannot happen leaves no
+# output behind.
+sub _check_writable {
     my $self = shift;
+    my $wh = $self->{+WH} or croak "Cannot call write on a pipe reader";
+    croak "Cannot call write on a closed pipe" unless defined fileno($wh);
+    croak "Disconnected pipe" if $self->{+HIT_EPIPE};
+}
 
-    return $self->{+ADJUSTED_DSIZE} if defined $self->{+ADJUSTED_DSIZE};
+# The output queue, for the caller to add to. Queued output belongs to the
+# process and thread that queued it: a forked child or a cloned thread drops
+# what it inherited, because the original still holds those frames and sends
+# them itself.
+sub _out_queue {
+    my ($self, $tid) = @_;
+    my $owner = "$$:$tid";
+    my $queue = $self->{+OUT_BUFFER} //= [];
 
-    my $message_key = $self->{+MESSAGE_KEY}   // '';
-    my $prefix      = $self->{+BURST_PREFIX}  // '';
-    my $postfix     = $self->{+BURST_POSTFIX} // '';
+    @$queue = () if @$queue && ($self->{+OUT_OWNER} // $owner) ne $owner;
+    $self->{+OUT_OWNER} = $owner unless @$queue;
 
-    my $fix_size = bytes::length($prefix) + bytes::length($postfix) + bytes::length($message_key);
-    return $self->{+ADJUSTED_DSIZE} = $dsize - $fix_size;
+    return $queue;
 }
 
 sub write_message {
     my $self = shift;
     my ($data) = @_;
 
-    my $adjusted_dsize = $self->{+ADJUSTED_DSIZE} // $self->_adjusted_dsize;
+    croak "write_message requires a defined message" unless defined $data;
+    $self->_check_writable;
 
+    # Stringify an object first, because the UTF-8 check must look at its
+    # string, not the reference.
+    $data = "$data" if ref $data;
+
+    # Send the bytes the string is stored as, and flag a UTF-8 string so the
+    # reader can hand back the same string.
     my $flag = 0;
-    if ($self->{+COMPRESSION}) {
-        if ($self->_compress_all) {
-            $data = $self->_compress($data);
-        }
-        elsif (bytes::length($data) > $self->_large_threshold) {
-            # Only keep the compressed form when it actually saves space.
-            my $compressed = $self->_compress($data);
-            if (bytes::length($compressed) < bytes::length($data)) {
-                $data = $compressed;
-                $flag = SIZE_COMPRESSED_FLAG;
-            }
-        }
+    if (utf8::is_utf8($data)) {
+        utf8::encode($data);
+        $flag = SIZE_UTF8_FLAG;
     }
 
-    my $tid         = _get_tid();
-    my $message_key = $self->{+MESSAGE_KEY} // '';
-    my $dtotal      = bytes::length($data);
+    # $data is a byte string from here on (encoded above if it was UTF-8), so
+    # core length and substr count bytes.
+    my $tid    = _get_tid();
+    my $mixed  = $self->{+MIXED_DATA_MODE};
+    my $chunk  = $mixed ? PIPE_BUF - MESSAGE_HEAD : $dsize;
+    my $queue  = $self->_out_queue($tid);
+    my $dtotal = length($data);
 
-    my $parts = int($dtotal / $adjusted_dsize);
-    $parts++ if $dtotal % $adjusted_dsize;
+    # An empty message still needs one part, or it would never be sent.
+    my $parts = int($dtotal / $chunk);
+    $parts++ if $dtotal % $chunk || !$parts;
 
-    my $id = $parts - 1;
-
-    # Unwinding the loop for a 1-part message for micro-optimization
+    # Most messages are one part, so skip the loop for them. The frame head is
+    # written out here, not built by _message_head(), to save a sub call.
     if ($parts == 1) {
-        my $bytes = $data;
-        my $size  = $dtotal;
-        my $out   = $message_key . pack("l2L2", $$, $tid, $id--, $size | $flag) . $bytes;
-
-        my $out_size = $dtotal + ($self->{+DELIMITER_SIZE} // $self->delimiter_size) + $psize + ($message_key ? 1 : 0);
-
-        push @{$self->{+OUT_BUFFER} //= []} => [$out, $out_size];
+        my $header = pack("l2L2", $$, $tid, 0, $dtotal | $flag);
+        push @$queue => $mixed
+            ? FRAME_START . FRAME_MESSAGE . $header . pack('N', unpack('%32N4', $header) ^ FRAME_CHECK) . $data
+            : $header . $data;
     }
     else {
+        my $id = $parts - 1;
         for (my $part = 0; $part < $parts; $part++) {
-            my $bytes = bytes::substr($data, $part * $adjusted_dsize, $adjusted_dsize);
-            my $size  = bytes::length($bytes);
-
-            my $out = $message_key . pack("l2L2", $$, $tid, $id--, $size | $flag) . $bytes;
-
-            my $out_size = bytes::length($out) + ($self->{+DELIMITER_SIZE} // $self->delimiter_size);
-            push @{$self->{+OUT_BUFFER} //= []} => [$out, $out_size];
+            my $bytes = substr($data, $part * $chunk, $chunk);
+            my $cont  = $part ? SIZE_CONT_FLAG : 0;
+            my $header = pack("l2L2", $$, $tid, $id--, length($bytes) | $flag | $cont);
+            push @$queue => ($mixed ? _message_head($header) : $header) . $bytes;
         }
     }
 

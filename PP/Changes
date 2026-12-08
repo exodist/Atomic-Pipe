@@ -8,12 +8,26 @@
     - In mixed data mode, a \x0E in printed text that does not start a frame is read as line text.
     - Remove the burst_prefix, burst_postfix and message_key options.
     - Remove the undocumented delimiter_size() method.
+    - The constructors croak on unknown options instead of ignoring them, and name the valid ones.
+    - The constructors accept read_blocking and write_blocking and set the handle's blocking mode.
+    - write_message() and write_burst() croak before queueing anything if called on a reader, a closed handle or a disconnected pipe, and write_message() croaks if given an undefined message.
+    - blocking(), read_blocking() and write_blocking() return 1 on a pipe whose blocking mode was never set, instead of a false value.
+    - clone_reader() and clone_writer() keep mixed data mode, read_size(), use_io_select() and the blocking setting, and clone_reader() keeps partial_timeout().
+    - write_burst('') on a plain pipe returns 1 at once instead of hanging.
+    - On GNU/Hurd, messages and bursts from concurrent writers no longer interleave when a pipe is nearly full, though they still can on a named FIFO.
     - Require perl 5.14.
+    - resize() croaks on a size that is not a whole number from 1 to 2**31-1, instead of letting a large value wrap and shrink the pipe.
+    - Declare Win32::API and Win32API::File as prerequisites on Windows, where every use of Atomic::Pipe needs them.
     - Send character strings in messages and bursts as their stored bytes instead of dying, and return such messages from the reader as the same string.
     - Readers older than 0.034 cannot read messages sent from character strings.
+    - A forked child or new thread drops the output queue it inherited instead of sending the parent's queued parts a second time.
+    - Keep queued output intact when a signal handler writes to the same pipe while a write is blocked.
     - Read printed lines in mixed data mode in linear time, so text-heavy streams are several times faster in pure Perl.
     - write_burst() croaks if given undefined data, instead of warning and sending an empty burst.
     - get_line_burst_or_data(peek_line => 1) copies the unfinished line once per call instead of once for each frame it reads past.
+    - eof() returns false at once when data is buffered, instead of a blocking reader waiting for more.
+    - eof() stays false while a message part is still in the read buffer, so a reader loop reports a writer that died partway through a message part instead of ending quietly.
+    - Send an empty message as one part instead of silently dropping it.
     - get_line_burst_or_data(peek_line => 1) now peeks a pending line of "0" too.
     - In mixed data mode, a \r\n split across two reads now ends one line, not two, and after a lone \r the reader waits for the next byte or EOF.
 

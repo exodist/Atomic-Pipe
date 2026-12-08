@@ -48,6 +48,40 @@ messages are about 5-8% slower. Bursts, lines, plain mode and XS showed no measu
 Revisit if: a false frame is reported in practice, or the pure-Perl cost
 matters to a consumer.
 
+## 2026-12-07 — Queued output belongs to the process and thread that queued it
+
+**Ruling: a forked child or cloned thread drops a writer's inherited output
+queue instead of sending it, and never flushes it from `DESTROY`.**
+
+Sending it duplicated the parent's parts under the parent's pid and could
+hang the child on exit. The parent still holds those frames and sends them.
+
+Revisit if: a caller needs a child to finish sending the parent's output.
+
+## 2026-12-07 — `resize()` croaks on out-of-range sizes instead of clamping
+
+**Ruling: `resize()` croaks unless the size is a positive integer no larger
+than 2**31-1. It does not clamp to `max_size()`. `resize_or_max()` does.**
+
+The kernel takes an `int`, so larger values wrapped and shrank the pipe while
+reporting success. Clamping was rejected because root may legally exceed
+`pipe-max-size`.
+
+Revisit if: the kernel interface changes.
+
+## 2026-12-06 — Constructors reject unknown options
+
+**Ruling: every constructor croaks on an unknown option, naming the valid
+ones. `read_blocking` and `write_blocking` are accepted and set the handle's
+blocking mode (amended 2026-12-07); `pair()` applies each to the matching
+end.**
+
+Unknown keys used to be stored silently, so a typo or a removed option did
+nothing. The blocking options used to be stored without setting
+`O_NONBLOCK`, and the owner chose to make them work rather than reject them.
+
+Revisit if: an option is added.
+
 ## 2026-12-06 — Delimiters are fixed single bytes
 
 **Ruling: mixed data mode uses fixed delimiters: `\x0E` starts every frame,
@@ -93,6 +127,22 @@ reader, works the same when the caller compresses. The owner owns every
 consumer, and none used it.
 
 Revisit if: a consumer needs transparent compression back.
+
+## 2026-12-06 — Writes always go through the output queue
+
+**Ruling: the pure-Perl `write_message()` and `write_burst()` queue every part
+and send it from `flush()`. No shortcut that writes directly when the queue
+is empty.**
+
+A direct-write path measured 24-29% faster for small pure-Perl writes, but a
+signal handler that dies during the write would drop a single-part message,
+and a handler's own message could arrive before the interrupted one. The
+queue is what keeps writes safe under signals (see `t/write_interrupted.t` and
+`t/flush_reentrant.t`). XS is the fast path. XS does write directly when the queue is empty, and
+queues the current and remaining parts when a write blocks, is interrupted,
+or a signal arrives between writes, which keeps the same guarantees.
+
+Revisit if: a direct path can keep both guarantees.
 
 ## 2026-12-06 — Concurrent writers never interleave or break messages
 
