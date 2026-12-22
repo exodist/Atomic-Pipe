@@ -34,6 +34,10 @@
     - Report a message with a missing or repeated part, instead of returning a corrupt message.
     - A blocking reader retries a read that a signal interrupted, instead of returning nothing.
     - A non-blocking reader reports a select() error, such as a closed handle, instead of treating the pipe as empty.
+    - read_message() croaks in mixed data mode, where it used to misread frames.
+    - from_fh() works on a handle with O_NONBLOCK set, and its error shows the mode when given an invalid one.
+    - read_blocking() and write_blocking() store 0 or 1, so after you pass undef they return 0 instead of claiming a non-blocking handle blocks.
+    - close() closes both handles even when its final flush croaks.
     - get_line_burst_or_data(peek_line => 1) copies the unfinished line once per call instead of once for each frame it reads past.
     - If the system accepts only part of a frame, the writer marks the pipe invalid and drops the frame instead of sending it again later.
     - Add the partial_timeout reader option, which reports a message whose writer stopped between parts for longer than the timeout, even on a blocking reader. It is not available on Windows.

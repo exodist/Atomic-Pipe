@@ -369,6 +369,9 @@ sub _fh_mode {
     my ($fh) = @_;
 
     my $mode = fcntl($fh, Fcntl::F_GETFL(), 0) // return undef;
+
+    # Only the access mode counts. Other flags, such as O_NONBLOCK, may be set.
+    $mode &= eval { Fcntl::O_ACCMODE() } // 3;
     return '<&' if $mode == Fcntl::O_RDONLY();
     return '>&' if $mode == Fcntl::O_WRONLY();
     return undef;
@@ -426,7 +429,7 @@ sub from_fh {
 
     # Mode is optional: from_fh($fh, %params) or from_fh($mode, $fh, %params).
     my $mode;
-    $mode = shift if @_ && !ref($_[0]) && $MODE_TO_DIR{$_[0]};
+    $mode = shift if @_ && !ref($_[0]) && $_[0] =~ /^[<>+]/;
     my $ifh = shift;
     my %params = @_;
 
@@ -716,13 +719,15 @@ sub read_blocking {
     my $self = shift;
     my $rh   = $self->{+RH} or croak "Not a reader";
 
-    ($self->{+READ_BLOCKING}) = @_ if @_;
+    return $self->{+READ_BLOCKING} // 1 unless @_;
 
-    unless (IS_WIN32) {
-        $rh->blocking(@_);
-    }
+    # Store what the handle is set to, so a false value such as undef cannot
+    # make a non-blocking handle report itself as blocking.
+    my $val = $_[0] ? 1 : 0;
+    $self->{+READ_BLOCKING} = $val;
+    $rh->blocking($val) unless IS_WIN32;
 
-    return $self->{+READ_BLOCKING} // 1;
+    return $val;
 }
 
 sub write_blocking {
@@ -731,7 +736,7 @@ sub write_blocking {
 
     return $self->{+WRITE_BLOCKING} // 1 unless @_;
 
-    my ($val) = @_;
+    my $val = $_[0] ? 1 : 0;
     $self->{+WRITE_BLOCKING} = $val;
 
     if (IS_WIN32) {
@@ -877,11 +882,15 @@ sub _flush_before_close {
 
 sub close {
     my $self = shift;
+
+    # Close both handles even if the final flush croaks, then rethrow.
+    my $err;
     if ($self->{+WH}) {
-        $self->_flush_before_close;
+        eval { $self->_flush_before_close; 1 } or $err = $@;
         close(delete $self->{+WH});
     }
     close(delete $self->{+RH}) if $self->{+RH};
+    die $err if defined $err;
     return;
 }
 
@@ -1282,6 +1291,9 @@ sub _error_string {
 sub read_message {
     my $self = shift;
     my %params = @_;
+
+    # Frames would be parsed as plain message headers.
+    croak "read_message cannot be used in mixed_data_mode" if $self->{+MIXED_DATA_MODE};
 
     my ($id, $out, $flags) = $self->_extract_message(%params);
 
@@ -1937,7 +1949,8 @@ B<NOTES:>
 
 =item 1.
 
-Do not use this in mixed data mode. Use C<get_line_burst_or_data()>.
+In mixed data mode this croaks with C<"read_message cannot be used in
+mixed_data_mode">. Use C<get_line_burst_or_data()> instead.
 
 =item 2.
 
@@ -2002,16 +2015,16 @@ The original process or thread sends it.
 
 =item $r->read_blocking($bool)
 
-Returns the value last set, or 1 if it was never set. When given a value, it
-sets the value first. Croaks with C<"Not a reader"> if the object is only a
+Returns 1 if the reader blocks and 0 if it does not. Blocking is the default.
+When given a value, it sets the mode first, treating any true value as 1. Croaks with C<"Not a reader"> if the object is only a
 writer.
 
 =item $bool = $w->write_blocking
 
 =item $w->write_blocking($bool)
 
-Returns the value last set, or 1 if it was never set. When given a value, it
-sets the value first. Croaks with C<"Not a writer"> if the object is only a
+Returns 1 if the writer blocks and 0 if it does not. Blocking is the default.
+When given a value, it sets the mode first, treating any true value as 1. Croaks with C<"Not a writer"> if the object is only a
 reader.
 
 =item $bool = $p->pending_output
@@ -2247,15 +2260,33 @@ Returns 1 if this object has only the write handle, and undef otherwise.
 
 Returns a new reader on a copy of the read handle. The clone keeps mixed data
 mode, C<read_size()>, C<use_io_select()>, C<partial_timeout()>, and the
-blocking setting. The two handles share one blocking flag, so changing the
-blocking mode on one changes both.
+blocking setting. The two handles share one O_NONBLOCK flag, so setting the
+blocking mode on one object changes the other's handle too. Each
+object still keeps its own setting, which decides whether it waits for data,
+so set the mode on both.
 
 =item $w = $p->clone_writer
 
 Returns a new writer on a copy of the write handle. The clone keeps mixed data
 mode, C<read_size()>, C<use_io_select()>, and the blocking setting. The two
-handles share one blocking flag, so changing the blocking mode on one changes
-both.
+handles share one O_NONBLOCK flag, so setting the blocking mode on one object
+changes the other's handle too. Each object still keeps its own
+setting, which decides whether it waits for room, so set the mode on both.
+
+B<NOTES:>
+
+=over 4
+
+=item 1.
+
+Messages from the clone and the original carry the same process and thread
+id, so the reader cannot tell them apart. If one object still has queued
+output (see C<pending_output()>) and you write a message with the other in
+the same thread, the reader reports the unfinished message as lost. Call
+C<flush()> on the first object before writing with the second. This applies
+to any two objects that write to one pipe from one thread.
+
+=back
 
 =item $p->reader
 
