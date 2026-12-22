@@ -13,9 +13,7 @@ for my $use_select (io_select_modes()) {
 
         sub push_buffer {
             my ($w, $data) = @_;
-
-            my $size = $w->fits_in_burst($data);
-            push @{$w->{out_buffer} //= []} => [$data, $size];
+            push @{$w->{out_buffer} //= []} => $data;
         };
 
         push_buffer($w, "aaaaa");

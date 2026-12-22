@@ -41,6 +41,17 @@ for my $use_select (io_select_modes()) {
 
             ok($r->eof, "EOF");
         };
+
+        subtest peek_false_line => sub {
+            my ($r, $w) = Atomic::Pipe->pair(mixed_data_mode => 1, use_io_select => $use_select);
+
+            # A held line of "0" is offered as a peek like any other.
+            syswrite($w->wh, "0") or die "Could not write: $!";
+            is([$r->get_line_burst_or_data(peek_line => 1)], [peek => "0"], "a held \"0\" is peeked");
+
+            $w->close;
+            is([$r->get_line_burst_or_data(peek_line => 1)], [line => "0"], "line arrives at EOF");
+        };
     };
 }
 

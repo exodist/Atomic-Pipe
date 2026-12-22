@@ -19,8 +19,8 @@ for my $mixed (1, 0) {
         # Build the stream first and count its exact size on the wire, so the
         # skip below can guarantee everything fits in the pipe (writing more
         # than fits before reading would deadlock).
-        my $dsize = $w->_adjusted_dsize;
-        my $frame = 16 + ($mixed ? 3 : 0);    # header, plus key and delimiters in mixed mode
+        my $frame = 16 + ($mixed ? 2 : 0);    # header, plus frame start and type in mixed mode
+        my $dsize = Atomic::Pipe::PIPE_BUF() - $frame;
         my (@expect, $total);
         my $i = 0;
         while (($total // 0) < $STREAM) {

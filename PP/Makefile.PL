@@ -5,7 +5,7 @@
 use strict;
 use warnings;
 
-use 5.010000;
+use 5.014000;
 use ExtUtils::MakeMaker;
 
 use Config qw/%Config/;
@@ -24,13 +24,13 @@ if ($ENV{AUTOMATED_TESTING}) {
 
 my %WriteMakefileArgs = (
   "ABSTRACT" => "Send atomic messages from multiple writers across a POSIX pipe.",
-  "AUTHOR" => "Chad Granum <exodist\@cpan.org>",
+  "AUTHOR" => "Chad Granum <exodist7\@gmail.com>",
   "CONFIGURE_REQUIRES" => {
     "ExtUtils::MakeMaker" => 0
   },
   "DISTNAME" => "Atomic-Pipe",
   "LICENSE" => "perl",
-  "MIN_PERL_VERSION" => "5.010000",
+  "MIN_PERL_VERSION" => "5.014000",
   "NAME" => "Atomic::Pipe",
   "PREREQ_PM" => {
     "Carp" => 0,
@@ -48,7 +48,7 @@ my %WriteMakefileArgs = (
   },
   "VERSION" => "0.034",
   "test" => {
-    "TESTS" => "t/*.t"
+    "TESTS" => "t/shared/*.t"
   }
 );
 

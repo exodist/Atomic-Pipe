@@ -8,21 +8,35 @@ my ($r, $w) = Atomic::Pipe->pair(mixed_data_mode => 1);
 $w->close;
 $r->fill_buffer;    # observe the EOF
 
-my $buffer = $r->{mixed_buffer} = {
-    lines      => undef,
-    burst      => '0',
-    in_burst   => 0,
-    in_message => 0,
-    strip_term => 0,
-};
+my $buffer = $r->{mixed_buffer} = {lines => undef};
 
-ok(!$r->eof, "buffered burst data '0' means not EOF");
-
-$buffer->{burst} = '';
 $buffer->{lines} = '0';
 ok(!$r->eof, "buffered line data '0' means not EOF");
 
 $buffer->{lines} = '';
 ok($r->eof, "empty buffers at EOF really is EOF");
+
+# A blocking reader with a whole message buffered must not wait for more data.
+subtest 'blocking eof with a message buffered' => sub {
+    skip_all "Needs alarm" if $^O eq 'MSWin32';
+
+    my ($r, $w) = Atomic::Pipe->pair;
+    $w->write_message("one");
+    $w->write_message("two");
+    $r->read_blocking(1);
+    is($r->read_message, "one", "read the first message");
+
+    my $got = eval {
+        local $SIG{ALRM} = sub { die "timeout\n" };
+        alarm 5;
+        my $eof = $r->eof;
+        alarm 0;
+        $eof;
+    };
+    alarm 0;
+    is($@,   '', "eof() did not block");
+    is($got, 0,  "eof() is false with a message buffered");
+    is($r->read_message, "two", "the buffered message is still there");
+};
 
 done_testing;

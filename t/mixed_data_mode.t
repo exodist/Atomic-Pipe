@@ -1,5 +1,9 @@
 use Test2::V0;
 use Atomic::Pipe;
+
+# The first 8 bytes of a mixed data mode burst holding $size bytes of data:
+# frame start, type, length and check.
+sub burst_head { my ($size) = @_; "\x0E\x11" . pack('nN', $size, $size ^ Atomic::Pipe::FRAME_CHECK()) }
 use Time::HiRes qw/sleep/;
 BEGIN { *PIPE_BUF = Atomic::Pipe->can('PIPE_BUF') }
 
@@ -13,6 +17,26 @@ BEGIN {
     my $path = __FILE__;
     $path =~ s{[^/\\]+\.t$}{select_mode.pm};
     require "./$path";
+}
+
+# Write $data as message parts straight onto the pipe, the way write_message()
+# would. $before->($n) runs before part $n (from 1), and $parts stops early, so
+# a test can interleave output or truncate a message with either backend.
+sub write_parts {
+    my ($w, $data, %params) = @_;
+
+    my $dsize  = PIPE_BUF - 22;    # frame start, type, header, and check
+    my @chunks = unpack("(a$dsize)*", $data);
+    my $id     = @chunks;
+    my $max    = $params{parts} // @chunks;
+
+    for my $n (1 .. $max) {
+        my $chunk = $chunks[$n - 1];
+        $params{before}->($n) if $params{before};
+        my $cont = $n > 1 ? 0x20000000 : 0;    # every part but the first
+        my $part = Atomic::Pipe::_message_head(pack("l2L2", $$, 0, --$id, length($chunk) | $cont)) . $chunk;
+        syswrite($w->wh, $part) == length($part) or die "Could not write part: $!";
+    }
 }
 
 for my $use_select (io_select_modes()) {
@@ -102,19 +126,10 @@ for my $use_select (io_select_modes()) {
             $wh->autoflush(1);
 
             worker {
-                no warnings 'redefine';
                 print $wh "A Line\n";
                 $wh->flush();
 
-                my $iter = 0;
-                my $wb   = Atomic::Pipe->can('_write_burst');
-                *Atomic::Pipe::_write_burst = sub {
-                    $iter++;
-                    print $wh "Line start ..." if $iter == 2;
-                    $wb->(@_);
-                };
-
-                $w->write_message("aa" x PIPE_BUF);
+                write_parts($w, "aa" x PIPE_BUF, before => sub { print $wh "Line start ..." if $_[0] == 2 });
 
                 print $wh "... line end\n";
 
@@ -190,7 +205,7 @@ for my $use_select (io_select_modes()) {
             $wh->autoflush(1);
 
             worker {
-                print $wh $w->{burst_prefix}, "xxxxx";
+                print $wh burst_head(100), "xxxxx";
                 $wh->flush();
             };
             close($wh);
@@ -199,56 +214,42 @@ for my $use_select (io_select_modes()) {
 
             ok(!$r->eof, "Not EOF");
 
-            like(
-                dies { $r->get_line_burst_or_data },
-                qr/Incomplete burst data received before end of pipe/,
-                "Incomplete burst data"
+            is(
+                [$r->get_line_burst_or_data],
+                [error => hash { field reason => 'the pipe closed partway through a burst'; field partial => 'xxxxx'; etc }],
+                "Incomplete burst data is an error"
             );
 
-            like(
-                dies { $r->eof },
-                qr/Incomplete burst data received before end of pipe/,
-                "EOF is invalid when the pipe is invalid"
-            );
+            ok($r->eof, "EOF once the error is reported");
         };
 
         subtest incomplete_message => sub {
             my ($r, $w) = Atomic::Pipe->pair(mixed_data_mode => 1, use_io_select => $use_select);
 
-            worker {
-                no warnings 'redefine';
-
-                # Only write part 1
-                my $wb   = Atomic::Pipe->can('_write_burst');
-                my $iter = 0;
-                *Atomic::Pipe::_write_burst = sub {
-                    if ($iter++) {
-                        @{$w->{out_buffer}} = ();
-                        return;
-                    }
-
-                    $wb->(@_);
-                };
-
-                $w->write_message("AA" x PIPE_BUF);
-            };
-
+            worker { write_parts($w, "AA" x PIPE_BUF, parts => 1) };
             $w->close;
             cleanup();
 
             ok(!$r->eof, "Not EOF");
 
+            my ($type, $info) = $r->get_line_burst_or_data;
+            is($type, 'error', "the lost message is reported as an error");
             like(
-                dies { $r->get_line_burst_or_data },
-                qr/Incomplete message received before EOF/,
-                "Incomplete message data"
+                $info,
+                {
+                    tid            => 0,
+                    reason         => 'the pipe closed before the message finished',
+                    parts_expected => 3,
+                    parts_received => 1,
+                    bytes_received => PIPE_BUF - 22,
+                    partial        => 'A' x (PIPE_BUF - 22),
+                },
+                "the error says what was lost"
             );
+            ok($info->{pid}, "the error names the writer's pid");
 
-            like(
-                dies { $r->eof },
-                qr/Incomplete message received before EOF/,
-                "EOF is invalid when pipe is invalid"
-            );
+            ok($r->eof, "EOF once the error is reported");
+            is([$r->get_line_burst_or_data], [], "nothing more to read");
         };
     };
 }

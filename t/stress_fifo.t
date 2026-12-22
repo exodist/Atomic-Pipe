@@ -16,6 +16,10 @@ BEGIN {
     require "./$path";
 }
 
+# Atomic::Pipe documents that several writers to one named FIFO can mix their
+# messages on GNU/Hurd once the FIFO is nearly full.
+skip_all "writes to a nearly full named FIFO are not atomic on GNU/Hurd" if $^O eq 'gnu';
+
 use POSIX qw/mkfifo/;
 use File::Temp qw/tempdir/;
 use File::Spec;

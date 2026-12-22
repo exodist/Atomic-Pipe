@@ -17,6 +17,8 @@ use POSIX ();
 skip_all 'timing test; set EXTENDED_TESTING=1 to run under AUTOMATED_TESTING'
     if $ENV{AUTOMATED_TESTING} && !$ENV{EXTENDED_TESTING};
 
+skip_all 'on GNU/Hurd, timing is dominated by a timer-tick wait each time the pipe fills' if $^O eq 'gnu';
+
 my $SMALL = 2 * 1024 * 1024;
 my $LARGE = 16 * 1024 * 1024;
 my $BOUND = 32;    # 8x the data; quadratic would be ~64x
