@@ -29,7 +29,10 @@
     - If a message part is cut off at EOF or a read fails, the pipe no longer becomes permanently invalid, which now happens only for a plain-mode part with an impossible size.
     - In mixed data mode, if a frame's length cannot fit in one atomic write, the frame is read as line text.
     - write_burst() croaks if given undefined data, instead of warning and sending an empty burst.
+    - A signal handler that dies during a write no longer makes the writer send a message part twice.
+    - If a writer set to block has a non-blocking handle, flush() now waits for room in a full pipe instead of spinning.
     - get_line_burst_or_data(peek_line => 1) copies the unfinished line once per call instead of once for each frame it reads past.
+    - If the system accepts only part of a frame, the writer marks the pipe invalid and drops the frame instead of sending it again later.
     - Add the partial_timeout reader option, which reports a message whose writer stopped between parts for longer than the timeout, even on a blocking reader. It is not available on Windows.
     - A blocking read with use_io_select keeps waiting when a signal handler returns, instead of returning undef as if at EOF.
     - eof() returns false at once when data is buffered, instead of a blocking reader waiting for more.

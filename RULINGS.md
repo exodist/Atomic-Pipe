@@ -54,6 +54,13 @@ matters to a consumer.
 EAGAIN sleeps 1 ms and retries. No backoff, no `SO_SNDBUF` change.
 `t/linear_scaling.t` skips on Hurd, and POD note 7 documents the wait.**
 
+Amended 2026-12-22: every platform now uses the same 1 ms wait whenever a
+writer set to block finds its non-blocking handle full, for example in
+`close()` or `DESTROY` after non-blocking writes. Before, other platforms spun
+at full CPU until the reader made room. `select()` would wake sooner, but it
+does not work on Windows pipes, and on Hurd it reports a pipe writable before
+a whole part fits, so the writer spins.
+
 Hurd rounds the sleep up to one ~20 ms tick, and a pipe holds 16 KB, so a
 writer that outruns its reader is about 8x slower than the old blocking write
 (which was fast but not atomic). Measured on the lab guest, one writer, 1 KB

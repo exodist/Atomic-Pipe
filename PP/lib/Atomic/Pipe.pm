@@ -950,44 +950,51 @@ sub flush {
     local $self->{_flushing} = 1;
 
     while (@$buffer) {
-        my $got = $self->_write_burst($buffer->[0]);
+        # A frame that went out has already left the queue, see _write_burst().
+        next if defined $self->_write_burst($buffer);
+        return unless $blocking;
 
-        return unless $blocking || defined $got;
-
-        unless (defined $got) {
-            # On Hurd every part goes out with a non-blocking send(), so wait
-            # for the reader to make room instead of spinning.
-            if (IS_HURD) {
-                require Time::HiRes;
-                Time::HiRes::sleep(0.001);
-            }
-            next;
-        }
-
-        shift @$buffer;
+        # The pipe is full, and this writer is set to block but its handle is
+        # non-blocking (always the case on Hurd, where every part goes out
+        # with a non-blocking send()), so wait for the reader to make room
+        # instead of spinning.
+        require Time::HiRes;
+        Time::HiRes::sleep(0.001);
     }
 
     return;
 }
 
+# Write the frame at the head of $queue, and remove it from $queue once it is
+# sent. Returns the bytes written, or undef when the pipe is full and the
+# handle does not block.
 sub _write_burst {
     my $self = shift;
-    my ($data) = @_;
+    my ($queue) = @_;
+    my $data = $queue->[0];
     my $size = length($data);
 
     my $wh = $self->{+WH} or croak "Cannot call write on a pipe reader";
 
     croak "Disconnected pipe" if $self->{+HIT_EPIPE};
 
+    # Remove the frame in the same statement as the write that sent it, with no
+    # logical operator in between. Perl runs a deferred signal handler only between
+    # statements and at logical operators, so a handler that dies cannot leave
+    # a sent frame queued for flush() to send again. A frame that was only
+    # partly sent is removed too, since sending it again would only add bytes
+    # the reader cannot use. A failed write returns undef, which compares as 0
+    # here.
+    no warnings 'uninitialized';
     my $wrote;
     SWRITE: {
         if (IS_HURD) {
             # A named FIFO is not a socket, so it gets a plain write.
-            $wrote = send($wh, $data, MSG_DONTWAIT);
-            $wrote = syswrite($wh, $data, $size) if !defined($wrote) && $! == ENOTSOCK;
+            splice(@$queue, 0, ($wrote = send($wh, $data, MSG_DONTWAIT)) > 0);
+            splice(@$queue, 0, ($wrote = syswrite($wh, $data, $size)) > 0) if !defined($wrote) && $! == ENOTSOCK;
         }
         else {
-            $wrote = syswrite($wh, $data, $size);
+            splice(@$queue, 0, ($wrote = syswrite($wh, $data, $size)) > 0);
         }
 
         # $! is only meaningful when syswrite fails.
@@ -1002,9 +1009,11 @@ sub _write_burst {
             $self->throw_invalid("syswrite failed: $!");
         }
 
-        redo SWRITE unless $wrote;
+        # If nothing was written, the pipe has no room yet. If only part of the
+        # frame was written, the reader is misaligned for good.
+        return undef unless $wrote;
         last SWRITE if $wrote == $size;
-        die "partial write: $wrote vs $size: $!";
+        $self->throw_invalid("partial write: $wrote of $size bytes");
     }
 
     return $wrote;
@@ -1074,13 +1083,18 @@ sub write_message {
             : $header . $data;
     }
     else {
+        # Queue all the parts at once, so a signal handler cannot queue a
+        # message between them, or die with only some of this message's parts
+        # queued.
+        my @frames;
         my $id = $parts - 1;
         for (my $part = 0; $part < $parts; $part++) {
             my $bytes = substr($data, $part * $chunk, $chunk);
             my $cont  = $part ? SIZE_CONT_FLAG : 0;
             my $header = pack("l2L2", $$, $tid, $id--, length($bytes) | $flag | $cont);
-            push @$queue => ($mixed ? _message_head($header) : $header) . $bytes;
+            push @frames => ($mixed ? _message_head($header) : $header) . $bytes;
         }
+        push @$queue => @frames;
     }
 
     $self->flush();
