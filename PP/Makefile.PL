@@ -40,6 +40,8 @@ my %WriteMakefileArgs = (
     "List::Util" => "1.44",
     "POSIX" => 0,
     "Scalar::Util" => 0,
+    "Socket" => 0,
+    "Time::HiRes" => 0,
     "bytes" => 0,
     "constant" => 0
   },
@@ -60,7 +62,9 @@ my %FallbackPrereqs = (
   "List::Util" => "1.44",
   "POSIX" => 0,
   "Scalar::Util" => 0,
+  "Socket" => 0,
   "Test2::V0" => "0.000127",
+  "Time::HiRes" => 0,
   "bytes" => 0,
   "constant" => 0
 );
@@ -73,5 +77,10 @@ unless ( eval { ExtUtils::MakeMaker->VERSION('6.63_03') } ) {
 
 delete $WriteMakefileArgs{CONFIGURE_REQUIRES}
   unless eval { ExtUtils::MakeMaker->VERSION(6.52) };
+
+if ( $^O eq 'MSWin32' ) {
+	$WriteMakefileArgs{PREREQ_PM}{'Win32::API'} = $FallbackPrereqs{'Win32::API'} = '0';
+	$WriteMakefileArgs{PREREQ_PM}{'Win32API::File'} = $FallbackPrereqs{'Win32API::File'} = '0';
+}
 
 WriteMakefile(%WriteMakefileArgs);

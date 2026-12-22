@@ -1,5 +1,7 @@
 {{$NEXT}}
 
+0.034     2026-12-22 14:55:17-08:00 America/Los_Angeles
+
     - Remove zstd compression, so compress large payloads yourself and send them with write_message().
     - Mixed data mode frames now carry their length instead of ending at \x0F, so bursts may hold any bytes.
     - Mixed data mode frames carry a 4-byte check of their header, so printed binary data is almost never taken for a burst or message.
