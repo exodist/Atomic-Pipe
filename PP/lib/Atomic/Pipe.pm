@@ -285,6 +285,9 @@ sub fill_buffer {
                 local $! = 0;
                 last if $sel->can_read(0);
 
+                # A select error is left for the sysread below to report.
+                last if $! && !$RETRY_ERRNO{0 + $!};
+
                 # Nothing to read: the pipe is empty, so every writer had room.
                 if ($timeout && !$RETRY_ERRNO{0 + $!}) {
                     ($expired, $wait) = $self->_check_partials(1);
@@ -314,10 +317,7 @@ sub fill_buffer {
         my $got = sysread($rh, $rbuff, $to_read);
         unless(defined $got) {
             return 0 if $NONBLOCK_ERRNO{0 + $!};    # Non-blocking, nothing to read
-            if ($RETRY_ERRNO{0 + $!}) {
-                next unless $use_select; # retry on EINTR in fallback mode
-                return 0;               # IO::Select handles EINTR
-            }
+            next if $RETRY_ERRNO{0 + $!};           # A signal interrupted the read
             croak "Could not read from the pipe: $!";
         }
 
@@ -1149,6 +1149,13 @@ sub _assemble {
     my $pending = $buffers && exists $buffers->{$tag};
 
     if ($flags & SIZE_CONT_FLAG) {
+        # Part ids count down by one. Any other id means a part is missing or
+        # came twice, so the message so far is lost, and its later parts are
+        # reported as "the first part never arrived".
+        if ($pending && $id != $state->{parts}->{$tag}->[-1] - 1) {
+            $self->_lose_partial($tag, 'a part of the message is missing or repeated');
+            $pending = 0;
+        }
         $state->{orphans}->{$tag} = 1 unless $pending;
     }
     elsif ($pending) {
@@ -1622,6 +1629,8 @@ The reasons:
 =item * C<"the writer started another message before finishing this one"> - The same process and thread sent the first part of a new message.
 
 =item * C<"the first part never arrived"> - Later parts arrived without the first.
+
+=item * C<"a part of the message is missing or repeated"> - A part of the message was skipped or sent twice. Later parts of that message are then reported with C<"the first part never arrived">.
 
 =item * C<"the pipe closed partway through a message part"> - The pipe reached EOF in the middle of a part. Only a broken writer causes this.
 

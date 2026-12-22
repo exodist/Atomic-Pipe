@@ -31,6 +31,9 @@
     - write_burst() croaks if given undefined data, instead of warning and sending an empty burst.
     - A signal handler that dies during a write no longer makes the writer send a message part twice.
     - If a writer set to block has a non-blocking handle, flush() now waits for room in a full pipe instead of spinning.
+    - Report a message with a missing or repeated part, instead of returning a corrupt message.
+    - A blocking reader retries a read that a signal interrupted, instead of returning nothing.
+    - A non-blocking reader reports a select() error, such as a closed handle, instead of treating the pipe as empty.
     - get_line_burst_or_data(peek_line => 1) copies the unfinished line once per call instead of once for each frame it reads past.
     - If the system accepts only part of a frame, the writer marks the pipe invalid and drops the frame instead of sending it again later.
     - Add the partial_timeout reader option, which reports a message whose writer stopped between parts for longer than the timeout, even on a blocking reader. It is not available on Windows.
