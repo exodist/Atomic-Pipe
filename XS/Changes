@@ -1,5 +1,7 @@
 {{$NEXT}}
 
+    - Support max_read(), which limits how much one non-blocking get_line_burst_or_data() call reads.
+
 0.001     2026-12-22 14:56:35-08:00 America/Los_Angeles
 
     - Initial release: an XS backend that Atomic::Pipe uses automatically when installed.

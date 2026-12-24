@@ -18,6 +18,31 @@ see `~/projects/Agents/AGENTS.md` under "What earns a place in `RULINGS.md`".
 
 ---
 
+## 2026-12-23 — Non-blocking mixed-mode reads stop after `max_read` bytes
+
+**Ruling: a non-blocking `get_line_burst_or_data()` call stops reading after
+`max_read` bytes, 128 KiB by default. If nothing whole has arrived by then, it
+returns an empty list, or a `peek` when `peek_line` is set and there is
+unfinished line text. A blocking reader ignores the limit. 0 means no limit.
+`ABI_VERSION` is 2, because the XS backend reads the new key.**
+
+A writer can send output with no newline as fast as the reader takes it.
+Without a limit, one call then ran until the writer paused or closed the pipe,
+and IPC-Shepherd could not check timeouts or signals. The default is four
+times 32 KiB, the largest `PIPE_BUF` of any known platform. The size does not
+affect correctness, because partial data stays buffered.
+
+Rejected: a limit on blocking readers, because callers may take an empty list
+for EOF and would lose the rest of a long message or line. Also rejected: a
+per-call argument that is off by default, which fixes only the callers that
+know to pass it.
+
+`read_message()` has a similar loop and no limit. No caller has reported a
+problem with it.
+
+Revisit if: a caller needs to tell "limit reached" from "pipe empty", or
+`read_message()` is shown to hold a caller too long.
+
 ## 2026-12-22 — Mixed-mode frames carry a 4-byte header check
 
 **Ruling: every mixed-mode frame carries a 4-byte check after its length or
