@@ -289,7 +289,10 @@ sub fill_buffer {
         my $blocking = $self->{+READ_BLOCKING} // 1;
         my $timeout  = $self->{+PARTIAL_TIMEOUT};
 
-        while (1) {
+        # IO::Select ignores a closed handle. If a signal handler closed it, a
+        # new file can have its descriptor, and the select would wait for that
+        # file. The sysread below reports a closed handle.
+        while (defined fileno($rh)) {
             my ($expired, $wait) = $timeout ? $self->_check_partials(0) : (0, undef);
             return 0 if $expired;
 
