@@ -1,5 +1,7 @@
 {{$NEXT}}
 
+    - Fix the documented loop for lost messages. On any other error, such as a closed handle, the loop never ended, so update code that you copied from it.
+
 0.037     2026-12-27 17:31:54-08:00 America/Los_Angeles
 
     - Fix t/max_read.t hanging on Windows (#5).

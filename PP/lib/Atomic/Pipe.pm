@@ -1626,7 +1626,7 @@ the reader sees depends on how it reads:
 
 =over 4
 
-=item * If you use C<read_message()>, it croaks once for the lost message. Catch it with C<eval> to keep reading the other writers.
+=item * If you use C<read_message()>, it croaks once for the lost message. Catch that error to keep reading the other writers (see the loop under C<read_message()>).
 
 =item * If you use C<get_line_burst_or_data()>, it returns C<('error', \%info)> instead of croaking.
 
@@ -1638,11 +1638,11 @@ C<%info> holds:
 
 =over 4
 
-=item * pid, tid - The writer's process and thread ids, from the part headers. They are undef if no header arrived.
+=item * pid, tid - The writer's process and thread ids. They are undef for a burst.
 
 =item * reason - One of the reasons below.
 
-=item * parts_expected - How many parts the message has. It is undef if the first part never arrived.
+=item * parts_expected - How many parts the message has. It is undef for a burst, or if the first part of the message did not arrive whole.
 
 =item * parts_received - How many parts arrived.
 
@@ -1672,9 +1672,10 @@ The reasons:
 
 =back
 
-If a writer dies while other writers keep the pipe open, the reader notices
-when that writer writes again or when the pipe closes. If
-C<partial_timeout()> is set, the reader also notices once the timeout passes.
+While other writers keep the pipe open, the reader does not notice a lost
+message at once. It reports the message when the pipe closes, or when the same
+process and thread sends another message. To get the report sooner, set
+C<partial_timeout()>.
 
 =head1 COMPRESSION
 
@@ -1954,8 +1955,13 @@ C<write_burst()> on this object croaks the same way.
 
 =item $info = $r->read_message(debug => 1)
 
-Returns the next message. A blocking reader waits for one. A non-blocking
-reader returns undef when no whole message is ready. At EOF it returns undef.
+Returns the next message. A blocking reader waits until a message arrives, and
+returns undef once every writer has closed the pipe. A non-blocking reader
+returns undef when no whole message is ready. Call C<eof()> to find out
+whether more can arrive.
+
+A message can be an empty string or C<"0">, so test the result with
+C<defined()>. In list context you get an empty list instead of undef.
 
 B<Arguments:>
 
@@ -1977,24 +1983,37 @@ mixed_data_mode">. Use C<get_line_burst_or_data()> instead.
 =item 2.
 
 If a message cannot be completed, this croaks once. The next call carries on
-with the other writers' messages. To keep reading, wrap the call in C<eval>:
+with the other writers' messages. To keep reading, catch that error. Rethrow
+any other error, because every later call can throw it again. For a blocking
+reader, the loop looks like this:
 
     while (1) {
-        my $msg = eval { $r->read_message } // do { last unless $@; warn $@; next };
+        my $msg = eval { $r->read_message };
+
+        if (my $error = $@) {
+            die $error unless $error =~ m/^Lost a message/;
+            warn $error;
+            next;
+        }
+
+        # Every writer has closed the pipe.
+        last unless defined $msg;
+
         ...
     }
 
 The error reads C<"Lost a message from pid PID tid TID: REASON (got N of M
 parts)">. If the number of parts is unknown, it ends with C<"(got N bytes)">
-instead. If no header arrived, it names C<"an unknown writer"> in place of the
-pid and tid. The reasons are listed under L</"LOST MESSAGES">.
+instead. If the writer is unknown, it starts with C<"Lost a message from an
+unknown writer">. The reasons are listed under L</"LOST MESSAGES">.
 
 =item 3.
 
-If a part has a size no writer could have sent, the stream is out of step,
-and plain mode cannot find the next part. The read throws
-C<"Pipe is in an invalid state '...'">. After that, every read throws the same
-error, and so do C<eof()> and C<fill_buffer()>.
+Send only messages through a plain pipe. After a print or a burst, the reader
+cannot tell where the next message starts. Reads then usually throw
+C<"Pipe is in an invalid state '...'">. Once that happens, every later read
+throws the same error, and so do C<eof()> and C<fill_buffer()>. To print to
+the pipe as well, use L</"MIXED DATA MODE">.
 
 =item 4.
 
