@@ -1701,73 +1701,6 @@ When a signal handler returns, the interrupted read or write goes on.
 
 =back
 
-=head1 COMPRESSION
-
-Atomic::Pipe does not compress data. To shrink large payloads, compress them
-yourself and send the result with C<write_message()>:
-
-=for highlighter language=perl
-
-    use Compress::Zstd qw/compress decompress/;
-
-    # In the writer
-    $w->write_message(compress($data));
-
-    # In the reader
-    my $copy = decompress($r->read_message);
-
-On a local pipe compression does not make a stream faster. It helps only when
-writers must not wait for a slow reader, because compressed messages take less
-room in the pipe buffer.
-
-=head1 WIRE FORMAT
-
-The format can change in any release.
-
-A message is split into parts. Each part goes out in one write(2) of at most
-C<PIPE_BUF> bytes, so it arrives whole. A part is a 16-byte header and then
-the data:
-
-    pack('l2L2', $pid, $tid, $part_id, $size) . $data
-
-=over 4
-
-=item * $pid - The writer's process id (signed 32-bit).
-
-=item * $tid - The writer's thread id, or 0 if threads are not loaded (signed 32-bit).
-
-=item * $part_id - Counts down to 0, so a message in 3 parts sends ids 2, 1, and 0. Part 0 is always last, so the reader knows the message is complete.
-
-=item * $size - The low 29 bits are the length of C<$data>. Bit 30 (C<0x40000000>) is set on every part of a message whose string was stored as UTF-8, and the reader then returns the message as a UTF-8 string. Bit 29 (C<0x20000000>) is set on every part except the first, so the reader can tell when a writer stopped partway through a message.
-
-=back
-
-The fields use the machine's native byte order. A part holds at most
-C<PIPE_BUF - 16> bytes of data (C<PIPE_BUF - 22> in mixed data mode). An empty
-message is one part with no data. Parts from different writers can arrive
-interleaved. The reader puts them back together by process and thread id.
-
-When you use a plain pipe instead of mixed data mode, a burst is sent as raw
-bytes with no header, and it may not be longer than C<PIPE_BUF>.
-
-In mixed data mode every burst and message part is a frame. A frame starts
-with the shift-out byte (C<\x0E>) and a type byte, and a 4-byte check follows
-the burst's length or the part's header:
-
-    burst:        "\x0E\x11" . pack('nN', $size, $size ^ 0xA55A3CC3) . $data
-    message part: "\x0E\x10" . $header . pack('N', unpack('%32N4', $header) ^ 0xA55A3CC3) . $data
-
-C<$size> is the length of C<$data>. The check is always big-endian, and the
-sum is taken over the header's four 32-bit words read as big-endian. Frames
-carry their length and have no end marker, so bursts and messages may hold any
-bytes. A burst frame must fit in C<PIPE_BUF>, and its data is at most 65535
-bytes.
-
-The reader takes bytes for a frame only when the check matches and the length
-fits in one atomic write, so printed binary data is very unlikely to be
-mistaken for a frame. Bytes outside a frame are line text, and so is a
-C<\x0E> that does not start a frame.
-
 =head1 ATTRIBUTES AND METHODS
 
 =head2 CLASS METHODS
@@ -2450,6 +2383,73 @@ B<Arguments:>
 =back
 
 =back
+
+=head1 COMPRESSION
+
+Atomic::Pipe does not compress data. To shrink large payloads, compress them
+yourself and send the result with C<write_message()>:
+
+=for highlighter language=perl
+
+    use Compress::Zstd qw/compress decompress/;
+
+    # In the writer
+    $w->write_message(compress($data));
+
+    # In the reader
+    my $copy = decompress($r->read_message);
+
+On a local pipe compression does not make a stream faster. It helps only when
+writers must not wait for a slow reader, because compressed messages take less
+room in the pipe buffer.
+
+=head1 WIRE FORMAT
+
+The format can change in any release.
+
+A message is split into parts. Each part goes out in one write(2) of at most
+C<PIPE_BUF> bytes, so it arrives whole. A part is a 16-byte header and then
+the data:
+
+    pack('l2L2', $pid, $tid, $part_id, $size) . $data
+
+=over 4
+
+=item * $pid - The writer's process id (signed 32-bit).
+
+=item * $tid - The writer's thread id, or 0 if threads are not loaded (signed 32-bit).
+
+=item * $part_id - Counts down to 0, so a message in 3 parts sends ids 2, 1, and 0. Part 0 is always last, so the reader knows the message is complete.
+
+=item * $size - The low 29 bits are the length of C<$data>. Bit 30 (C<0x40000000>) is set on every part of a message whose string was stored as UTF-8, and the reader then returns the message as a UTF-8 string. Bit 29 (C<0x20000000>) is set on every part except the first, so the reader can tell when a writer stopped partway through a message.
+
+=back
+
+The fields use the machine's native byte order. A part holds at most
+C<PIPE_BUF - 16> bytes of data (C<PIPE_BUF - 22> in mixed data mode). An empty
+message is one part with no data. Parts from different writers can arrive
+interleaved. The reader puts them back together by process and thread id.
+
+When you use a plain pipe instead of mixed data mode, a burst is sent as raw
+bytes with no header, and it may not be longer than C<PIPE_BUF>.
+
+In mixed data mode every burst and message part is a frame. A frame starts
+with the shift-out byte (C<\x0E>) and a type byte, and a 4-byte check follows
+the burst's length or the part's header:
+
+    burst:        "\x0E\x11" . pack('nN', $size, $size ^ 0xA55A3CC3) . $data
+    message part: "\x0E\x10" . $header . pack('N', unpack('%32N4', $header) ^ 0xA55A3CC3) . $data
+
+C<$size> is the length of C<$data>. The check is always big-endian, and the
+sum is taken over the header's four 32-bit words read as big-endian. Frames
+carry their length and have no end marker, so bursts and messages may hold any
+bytes. A burst frame must fit in C<PIPE_BUF>, and its data is at most 65535
+bytes.
+
+The reader takes bytes for a frame only when the check matches and the length
+fits in one atomic write, so printed binary data is very unlikely to be
+mistaken for a frame. Bytes outside a frame are line text, and so is a
+C<\x0E> that does not start a frame.
 
 =head1 SOURCE
 
