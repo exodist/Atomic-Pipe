@@ -6,6 +6,7 @@
     - A read on a handle that is already closed now always dies. A blocking read could wait forever, and a non-blocking read saw an empty pipe.
     - partial_timeout() no longer reports a new message as lost because the previous message of the same writer took long.
     - partial_timeout() now works on systems without a working monotonic clock. It had no effect on GNU/Hurd with glibc before 2.41, and on others perl printed a warning.
+    - After a write died because the pipe is in an invalid state, later writes die with the same error. Before, they went on, and pure Perl also sent the message that had failed.
 
 0.037     2026-12-27 17:31:54-08:00 America/Los_Angeles
 

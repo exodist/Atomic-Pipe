@@ -1056,25 +1056,27 @@ sub _write_burst {
         splice(@$queue, 0, ($wrote = syswrite(($wh, $NOT_OPEN)[$$ != $pid], $data, $size)) > 0);
     }
 
-    # $! is only meaningful when syswrite fails.
-    unless (defined $wrote) {
-        if ($! == EPIPE || (IS_WIN32 && $! == 22)) {
-            $self->{+HIT_EPIPE} = 1;
-            delete $self->{+OUT_BUFFER};
-            croak "Disconnected pipe";
-        }
+    return $wrote if $wrote == $size;
+
+    my $error;
+    if (defined $wrote) {
+        # If nothing was written, the pipe has no room yet. If only part of the
+        # frame was written, the reader is misaligned for good.
+        return undef unless $wrote;
+        $error = "partial write: $wrote of $size bytes";
+    }
+    else {
         return undef if $NONBLOCK_ERRNO{0 + $!} || (IS_WIN32 && $! == 28);    # Non-blocking, pipe full
         return 0 if $RETRY_ERRNO{0 + $!};
         return undef if $$ != $pid;
-        $self->throw_invalid("syswrite failed: $!");
+        $error = "syswrite failed: $!" unless $! == EPIPE || (IS_WIN32 && $! == 22);
     }
 
-    # If nothing was written, the pipe has no room yet. If only part of the
-    # frame was written, the reader is misaligned for good.
-    return undef unless $wrote;
-    $self->throw_invalid("partial write: $wrote of $size bytes") unless $wrote == $size;
-
-    return $wrote;
+    # No later write or flush() may send anything.
+    $self->{+HIT_EPIPE} = 1;
+    delete $self->{+OUT_BUFFER};
+    $self->throw_invalid($error) if defined $error;
+    croak "Disconnected pipe";
 }
 
 # Croak before anything is queued, so a write that cannot happen leaves no
@@ -1083,7 +1085,9 @@ sub _check_writable {
     my $self = shift;
     my $wh = $self->{+WH} or croak "Cannot call write on a pipe reader";
     croak "Cannot call write on a closed pipe" unless defined fileno($wh);
-    croak "Disconnected pipe" if $self->{+HIT_EPIPE};
+    return unless $self->{+HIT_EPIPE};
+    $self->throw_invalid() if $self->{+INVALID_STATE};
+    croak "Disconnected pipe";
 }
 
 # The output queue, for the caller to add to. Queued output belongs to the

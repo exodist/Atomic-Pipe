@@ -247,15 +247,26 @@ static int tid(pTHX) {
 #define FRAME_FULL        0
 #define FRAME_WRITTEN     1
 
+/* Die if an earlier write failed for good. */
+static void check_connected(pTHX_ HV *self) {
+    if (!truthy(aTHX_ self, "hit_epipe")) return;
+    if (truthy(aTHX_ self, "invalid_state")) throw_invalid(aTHX_ self, "");    /* dies with the first error */
+    croak("Disconnected pipe");
+}
+
+/* After a write failed for good, no later write or flush may send anything. */
+static void stop_writes(pTHX_ HV *self) {
+    store_iv(aTHX_ self, "hit_epipe", 1);
+    (void)hv_delete(self, "out_buffer", 10, G_DISCARD);
+}
+
 /* Write one frame with a single write(2). A signal handler that dies must not
  * abandon parts that are not queued yet, so no handler runs before a write.
- * The caller gets FRAME_INTERRUPTED instead. A caller that takes the frame from
- * the head of a queue passes that queue, and write_frame() removes the frame
- * from it before croaking on a partial write. */
-static int write_frame(pTHX_ HV *self, int fd, const char *frame, STRLEN size, AV *queue) {
+ * The caller gets FRAME_INTERRUPTED instead. */
+static int write_frame(pTHX_ HV *self, int fd, const char *frame, STRLEN size) {
     ssize_t wrote;
 
-    if (truthy(aTHX_ self, "hit_epipe")) croak("Disconnected pipe");
+    check_connected(aTHX_ self);
 
 #ifdef __GNU__
     /* Hurd's blocking pipe writes are not atomic once the pipe is nearly
@@ -268,18 +279,19 @@ static int write_frame(pTHX_ HV *self, int fd, const char *frame, STRLEN size, A
 #endif
 
     if (wrote < 0) {
-        if (errno == EPIPE) {
-            store_iv(aTHX_ self, "hit_epipe", 1);
-            (void)hv_delete(self, "out_buffer", 10, G_DISCARD);
+        int error = errno;
+        if (error == EAGAIN || error == EWOULDBLOCK) return FRAME_FULL;
+        if (error == EINTR) return FRAME_INTERRUPTED;
+
+        stop_writes(aTHX_ self);
+        if (error == EPIPE) {
             /* Run a SIGPIPE handler now. If it dies, an eval around the write
              * must catch that. */
             PERL_ASYNC_CHECK();
             croak("Disconnected pipe");
         }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) return FRAME_FULL;
-        if (errno == EINTR) return FRAME_INTERRUPTED;
-        SETERRNO(errno, 0);
-        throw_invalid(aTHX_ self, form("syswrite failed: %s", Strerror(errno)));
+        SETERRNO(error, 0);
+        throw_invalid(aTHX_ self, form("syswrite failed: %s", Strerror(error)));
     }
 
     /* If nothing was written, the pipe has no room yet. If only part of the
@@ -287,7 +299,7 @@ static int write_frame(pTHX_ HV *self, int fd, const char *frame, STRLEN size, A
      * the frame again would only add more bytes the reader cannot use. */
     if (wrote == 0) return FRAME_FULL;
     if ((STRLEN)wrote == size) return FRAME_WRITTEN;
-    if (queue) SvREFCNT_dec(av_shift(queue));
+    stop_writes(aTHX_ self);
     throw_invalid(aTHX_ self, form("partial write: %ld of %ld bytes", (long)wrote, (long)size));
     return FRAME_FULL;    /* not reached */
 }
@@ -408,7 +420,7 @@ static void flush_queue(pTHX_ HV *self, bool blocking) {
 
         if (fd < 0) fd = write_fd(aTHX_ self);
 
-        got = write_frame(aTHX_ self, fd, frame, size, queue);
+        got = write_frame(aTHX_ self, fd, frame, size);
         if (got == FRAME_WRITTEN) {
             SvREFCNT_dec(av_shift(queue));
         }
@@ -428,7 +440,7 @@ static void flush_queue(pTHX_ HV *self, bool blocking) {
 static bool send_frame(pTHX_ HV *self, int fd, int thread, bool blocking, bool queue_only, const char *frame, STRLEN size) {
     if (!queue_only) {
         while (!PL_sig_pending) {
-            int got = write_frame(aTHX_ self, fd, frame, size, NULL);
+            int got = write_frame(aTHX_ self, fd, frame, size);
             if (got == FRAME_WRITTEN) return TRUE;
             if (got == FRAME_INTERRUPTED || !blocking) break;
             wait_for_room();
@@ -938,7 +950,7 @@ write_burst(self_sv, data_sv)
         else if (!dlen) {
             /* An empty plain burst sends nothing, but still needs a writer. */
             (void)write_fd(aTHX_ self);
-            if (truthy(aTHX_ self, "hit_epipe")) croak("Disconnected pipe");
+            check_connected(aTHX_ self);
             XSRETURN_IV(1);
         }
 
