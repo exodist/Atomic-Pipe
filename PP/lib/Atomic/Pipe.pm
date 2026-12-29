@@ -1812,30 +1812,32 @@ B<Arguments:>
 
 =over 4
 
-=item * max_read => $bytes - Optional: Sets C<max_read()>.
+=item * max_read => $bytes - Optional: Limits how much one C<get_line_burst_or_data()> call reads on a non-blocking reader, see C<max_read()>. The default is 131072.
 
-=item * mixed_data_mode => $bool - Optional: Turns on mixed data mode, see L</"MIXED DATA MODE">.
+=item * mixed_data_mode => $bool - Optional: When true, printed lines can share the pipe with messages and bursts, see L</"MIXED DATA MODE">. The default is off.
 
-=item * partial_timeout => $seconds - Optional: Sets C<partial_timeout()> on a reader. A writer ignores it.
+=item * partial_timeout => $seconds - Optional: Reports a message as lost if the rest of it does not arrive in time, see C<partial_timeout()>. The default is no timeout.
 
-=item * read_blocking => $bool - Optional: Sets C<read_blocking()> on a reader. A writer ignores it.
+=item * read_blocking => $bool - Optional: When true, reading waits for data. When false, reading returns at once. The default is 1, or 0 in mixed data mode.
 
-=item * read_size => $bytes - Optional: Sets C<read_size()>.
+=item * read_size => $bytes - Optional: Sets how many bytes the reader tries to read at a time. The default is 65536 on most systems.
 
-=item * use_io_select => $bool - Optional: Sets C<use_io_select()>. Croaks if true and IO::Select is not installed.
+=item * use_io_select => $bool - Optional: When true, the reader waits for data with L<IO::Select>, see C<use_io_select()>. The default is 1 if IO::Select is installed, except on Windows. Croaks if true and IO::Select is not installed.
 
-=item * write_blocking => $bool - Optional: Sets C<write_blocking()> on a writer. A reader ignores it.
+=item * write_blocking => $bool - Optional: When true, writing waits until the pipe has room. When false, writing queues what does not fit. The default is 1.
 
 =back
 
-Every constructor takes these options and croaks on any other, naming the
-valid ones. To change the blocking mode later, call C<blocking()>.
+Every constructor takes these options, and croaks if given any other option. A
+writer ignores C<partial_timeout> and C<read_blocking>, and a reader ignores
+C<write_blocking>. To change an option later, call the method with the same
+name. To turn on mixed data mode later, call C<set_mixed_data_mode()>.
 
 =item $p = Atomic::Pipe->new
 
 =item $p = Atomic::Pipe->new(%params)
 
-Returns one object that holds both ends of a new pipe. Most code wants
+Returns one object that holds both ends of a new pipe. Most code should call
 C<pair()> instead. To split the object into a reader and a writer, see
 L</"SPLITTING THE PIPE INTO READER AND WRITER">.
 
@@ -1845,7 +1847,14 @@ B<NOTES:>
 
 =item 1.
 
-Close every handle you do not need, or the reader never sees EOF.
+Until you split the object, reading from it never reaches EOF, because the
+object holds a write handle itself.
+
+=item 2.
+
+Split the object before you write more than the pipe holds. While the object is
+the only reader, nothing makes room in the pipe. The program then waits
+forever, in the write, in C<close()>, or when it ends.
 
 =back
 
@@ -1853,11 +1862,9 @@ Close every handle you do not need, or the reader never sees EOF.
 
 =item $w = Atomic::Pipe->write_fifo($FIFO_PATH, %params)
 
-Open the FIFO at C<$FIFO_PATH> and return a reader or a writer.
-
-These are separate constructors because the mode a FIFO reader needs is not
-obvious. C<read_fifo()> opens the FIFO with C<< '+<' >>, for reading and
-writing.
+Open an existing FIFO (named pipe) and return a reader or a writer. Both croak
+if C<$FIFO_PATH> is not a FIFO. To create a FIFO, call C<mkfifo()> from
+L<POSIX>.
 
 B<NOTES:>
 
@@ -1865,15 +1872,11 @@ B<NOTES:>
 
 =item 1.
 
-A reader from C<read_fifo()> never sees EOF, because it holds a write end
-itself.
+A reader from C<read_fifo()> never reaches EOF, because it holds a write handle
+itself. Once all writers are gone, a blocking read waits forever. Send your
+own "done" message, or use a non-blocking reader with your own exit condition.
 
 =item 2.
-
-Blocking reads wait forever once all writers are gone. Send your own "done"
-message, or use a non-blocking reader with your own exit condition.
-
-=item 3.
 
 C<write_fifo()> blocks until some process has the FIFO open for reading.
 
@@ -1884,51 +1887,39 @@ C<write_fifo()> blocks until some process has the FIFO open for reading.
 =item $p = Atomic::Pipe->from_fh($mode, $fh, %params)
 
 Returns a reader or a writer for C<$fh>. Croaks if C<$fh> is not a pipe.
-Without C<$mode>, it works out from C<$fh> whether to make a reader or a
-writer, and duplicates the handle.
+Closing the object does not close C<$fh>, so close both when you are done.
+
+On Linux you can leave out C<$mode>. You then get a reader for a read handle or
+a writer for a write handle, on a duplicate of the handle. Pass C<$mode> on
+other platforms. On some of them, such as FreeBSD and Solaris, C<from_fh()>
+croaks without it.
 
 Valid modes:
 
 =over 4
 
-=item '>&'
-
-Write-only. Duplicates the handle.
-
-=item '>&='
-
-Write-only. Reuses the same file descriptor instead of duplicating it.
-
 =item '<&'
 
-Read-only. Duplicates the handle.
+Returns a reader on a duplicate of the handle.
 
 =item '<&='
 
-Read-only. Reuses the same file descriptor instead of duplicating it.
+Returns a reader that uses the same file descriptor.
 
-=back
+=item '>&'
 
-B<NOTES:>
+Returns a writer on a duplicate of the handle.
 
-=over 4
+=item '>&='
 
-=item 1.
-
-Working out the mode from the handle works on Linux but not on BSD or
-Solaris. Pass C<$mode> on other platforms.
-
-=item 2.
-
-Working out the mode also fails if the handle has extra flags set, such as
-C<O_NONBLOCK>.
+Returns a writer that uses the same file descriptor.
 
 =back
 
 =item $p = Atomic::Pipe->from_fd($mode, $fd, %params)
 
 Returns a reader or a writer for file descriptor number C<$fd>. Croaks if
-C<$fd> is not a pipe. C<$mode> is required and takes the same values as for
+C<$fd> is not a pipe. C<$mode> is required. The valid modes are listed under
 C<from_fh()>.
 
 =back
