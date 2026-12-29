@@ -91,8 +91,8 @@ cd PP && ATOMIC_PIPE_NO_XS=1 ~/projects/Agents/bin/agent-test-lock -- prove --ti
 a broken build cannot pass by quietly testing the pure-Perl code.
 Set `ATOMIC_PIPE_NO_XS=1` to force the pure-Perl code with XS on `@INC`.
 
-The suite takes about 12 seconds at `-j16`. `t/stress.t` and
-`t/stress_fifo.t` are the slowest files, at about 8 and 12 seconds.
+The suite takes about 5 seconds at `-j16`. `t/partial_timeout.t` is the
+slowest file, at about 4 seconds.
 
 ---
 

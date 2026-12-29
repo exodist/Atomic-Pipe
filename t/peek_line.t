@@ -1,7 +1,6 @@
 use Test2::V0;
 use Atomic::Pipe;
 use Time::HiRes qw/sleep/;
-BEGIN { *PIPE_BUF = Atomic::Pipe->can('PIPE_BUF') }
 
 BEGIN {
     my $path = __FILE__;
