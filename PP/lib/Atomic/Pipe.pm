@@ -1523,42 +1523,66 @@ L</"MIXED DATA MODE">. To wait for several pipes at once, see C<rh()>.
 
 =head1 MIXED DATA MODE
 
-In mixed data mode the writer's pipe also serves as STDOUT or STDERR, so
-ordinary prints share the pipe with messages and bursts.
-C<get_line_burst_or_data()> on the reader separates them, returning each
-printed line, burst, and message in turn. This works because each burst and
-message part is one atomic write, framed as described in L</"WIRE FORMAT">.
+Use mixed data mode to read the printed output of a process and its messages
+from the same pipe. The process prints to a copy of the write handle, which
+can replace its STDOUT or STDERR, and sends messages with the writer. On the
+reader, C<get_line_burst_or_data()> returns the next printed line, message, or
+burst. A burst is a short string that is sent in one atomic write (see
+C<write_burst()>).
 
 =for highlighter language=perl
 
-    my $data = "some message data";
+    use Atomic::Pipe;
 
-    # Create a pair in mixed data mode
+    my ($r, $w) = Atomic::Pipe->pair(
+        mixed_data_mode => 1,
+        read_blocking   => 1,
+    );
+
+    my $pid = fork // die "Could not fork: $!";
+    if (!$pid) {
+        $r->close;
+
+        # Everything that this process prints now goes to the pipe.
+        open(STDOUT, '>&', $w->wh) or die "Could not redirect STDOUT: $!";
+
+        # Send each print at once, so it stays in order with the messages.
+        STDOUT->autoflush(1);
+
+        print "A line\n";
+        $w->write_message("A message");
+        system('echo', 'A line from another program');
+        exit 0;
+    }
+
+    # Close this copy of the writer, or the loop below never ends.
+    $w->close;
+
+    while (my ($type, $got) = $r->get_line_burst_or_data) {
+        print "Printed: $got"   if $type eq 'line';
+        print "Message: $got\n" if $type eq 'message';
+        warn "Lost a message: $got->{reason}\n" if $type eq 'error';
+    }
+
+A burst or a message can arrive in the middle of a printed line. The reader
+then returns the burst or the message first, and the whole line after it. In
+this example the reader does not block, which is the default in mixed data
+mode:
+
     my ($r, $w) = Atomic::Pipe->pair(mixed_data_mode => 1);
 
-    # Send STDOUT to the write handle
-    open(STDOUT, '>&', $w->wh) or die "Could not clone write handle: $!";
-
-    # Send each print at once, so it stays in order with the messages
+    open(STDOUT, '>&', $w->wh) or die "Could not redirect STDOUT: $!";
     STDOUT->autoflush(1);
-
-    print "A line!\n";
 
     print "Start a line ..."; # Note no "\n"
 
     # A burst may hold any bytes, including newlines. The reader gets it whole.
     $w->write_burst("This is a burst message\n\n\n");
-
-    # Sent in atomic parts
-    $w->write_message($data);
+    $w->write_message("some message data");
 
     print "... Finish the line we started earlier\n";
 
     my ($type, $got) = $r->get_line_burst_or_data;
-    # Type: 'line'
-    # Got:  "A line!\n"
-
-    ($type, $got) = $r->get_line_burst_or_data;
     # Type: 'burst'
     # Got:  "This is a burst message\n\n\n"
 
@@ -1570,19 +1594,13 @@ message part is one atomic write, framed as described in L</"WIRE FORMAT">.
     # Type: 'line'
     # Got:  "Start a line ...... Finish the line we started earlier\n"
 
-    # The reader is non-blocking, so this returns an empty list.
+    # Nothing is left, so this returns an empty list.
     ($type, $got) = $r->get_line_burst_or_data;
     # Type: undef
     # Got:  undef
 
 To turn on mixed data mode after construction, call C<set_mixed_data_mode()>
-on both ends:
-
-    $r->set_mixed_data_mode();
-    $w->set_mixed_data_mode();
-
-C<set_mixed_data_mode()> makes the reader non-blocking. The writer keeps its
-blocking mode and sends every burst and message as a frame.
+on both ends.
 
 B<NOTES:>
 
@@ -1590,10 +1608,14 @@ B<NOTES:>
 
 =item 1.
 
-A C<\x0E> in printed text is read as line text. The reader takes it for a
-frame only if a type byte and a frame header with a matching 4-byte check
-follow it (see L</"WIRE FORMAT">), and printed binary data is very unlikely to
-contain that.
+Only messages and bursts are protected from mixing. If several processes print
+to the pipe, turn on autoflush and print each line with a single C<print>.
+Lines that are longer than C<PIPE_BUF> bytes can still mix.
+
+=item 2.
+
+Printed text can hold any bytes. Printed binary data is very unlikely to be
+mistaken for a message or a burst (see L</"WIRE FORMAT">).
 
 =back
 
@@ -2352,16 +2374,19 @@ after this.
 
 =item $p->set_mixed_data_mode
 
-Turns on mixed data mode. On a reader it also turns off blocking. A writer
-keeps its blocking mode.
+Turns on mixed data mode. Call it on both ends of the pipe. On a reader it
+also turns off blocking. A writer keeps its blocking mode.
 
 =item ($type, $data) = $r->get_line_burst_or_data()
 
 =item ($type, $data) = $r->get_line_burst_or_data(peek_line => 1)
 
-Returns the next printed line, burst, or message from the pipe. The reader is
-non-blocking in mixed data mode, so this returns an empty list when nothing
-whole is ready. If you set the reader back to blocking, it waits instead.
+Returns the next printed line, burst, or message from the pipe.
+
+A reader in mixed data mode does not block by default, so this returns an
+empty list when nothing whole is ready. Call C<eof()> to find out whether more
+can arrive. If you set the reader to block, it waits for data, and you get an
+empty list only once every writer has closed the pipe.
 
 A non-blocking reader also returns an empty list, or C<'peek'> if you asked
 for it, once it has read C<max_read()> bytes and still has nothing whole. The
@@ -2377,26 +2402,13 @@ A line ends at C<\n>, C<\r\n>, or a lone C<\r>. If the buffer ends with
 C<\r>, the reader waits for the next byte, in case it is C<\n>. At EOF, any
 unfinished line is returned as a line.
 
+Croaks with C<"Not in mixed_data_mode"> on a plain pipe.
+
 B<Arguments:>
 
 =over 4
 
-=item * peek_line => $bool - Optional: When nothing whole is ready but part of a line is buffered, return C<'peek'> and that partial line. Later calls return the same line plus anything added since, until the line ends or the pipe reaches EOF.
-
-=back
-
-B<NOTES:>
-
-=over 4
-
-=item 1.
-
-Croaks with C<"Not in mixed_data_mode"> on a plain pipe.
-
-=item 2.
-
-C<get_line_burst_or_data()> never dies for a lost message or a frame cut off
-at EOF. It returns C<'error'> once for each, and the next call carries on.
+=item * peek_line => $bool - Optional: When true, a non-blocking reader also returns a line that has not ended yet, such as a prompt, with the type C<'peek'>. Later calls return the same line plus anything added since, until the line ends or the pipe reaches EOF. A blocking reader waits for the whole line instead. The default is off.
 
 =back
 
