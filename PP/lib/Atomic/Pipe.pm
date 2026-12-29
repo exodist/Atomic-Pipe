@@ -143,6 +143,9 @@ use constant DEFAULT_MAX_READ => 131_072;
 my $psize = 16;    # pack('l2L2'): pid, tid, part id, size
 my $dsize = PIPE_BUF - $psize;
 
+# Never opened, so a write to it always fails. See _write_burst().
+my $NOT_OPEN = \*NOT_OPEN;
+
 sub wh  { shift->{+WH} }
 sub rh  { shift->{+RH} }
 
@@ -967,17 +970,32 @@ sub flush {
     my $blocking = $params{blocking} // $self->{+WRITE_BLOCKING} // 1;
 
     my $buffer = $self->{+OUT_BUFFER} // return;
-    $buffer = $self->_out_queue(_get_tid()) if @$buffer;
 
     # A signal handler that writes to this pipe while a flush is blocked would
     # otherwise send the head entry a second time and drop the next one. Its
-    # parts stay queued, and this loop sends them in order.
+    # parts stay queued, and this loop sends them in order. If the handler
+    # forked, _out_queue() drops the frames of the parent in the child.
+    my $tid = _get_tid();
+    $self->_out_queue($tid) if $self->{_flushing};
     return if $self->{_flushing};
+
+    # The process that queued the output, or 0 if that was another process or
+    # thread.
+    my $pid = $$;
+    $pid = 0 if ($self->{+OUT_OWNER} // "$pid:$tid") ne "$pid:$tid";
     local $self->{_flushing} = 1;
 
     while (@$buffer) {
         # A frame that went out has already left the queue, see _write_burst().
-        next if defined $self->_write_burst($buffer);
+        my $wrote = $self->_write_burst($buffer, $pid);
+        next if $wrote;
+
+        # _write_burst() sends nothing that another process or thread queued,
+        # for example the parent of a child that a signal handler forked. This
+        # drops it.
+        $self->_out_queue($tid);
+
+        next if defined $wrote;    # a signal interrupted the write
         return unless $blocking;
 
         # The pipe is full, and this writer is set to block but its handle is
@@ -991,12 +1009,13 @@ sub flush {
     return;
 }
 
-# Write the frame at the head of $queue, and remove it from $queue once it is
-# sent. Returns the bytes written, or undef when the pipe is full and the
-# handle does not block.
+# Write the frame at the head of $queue, which process $pid queued, and remove it
+# from $queue once it is sent. Returns the bytes written, 0 when a signal
+# interrupted the write, or undef when nothing was written: the pipe is full and
+# the handle does not block, or this process is not $pid.
 sub _write_burst {
     my $self = shift;
-    my ($queue) = @_;
+    my ($queue, $pid) = @_;
     my $data = $queue->[0];
     my $size = length($data);
 
@@ -1011,36 +1030,37 @@ sub _write_burst {
     # partly sent is removed too, since sending it again would only add bytes
     # the reader cannot use. A failed write returns undef, which compares as 0
     # here.
-    no warnings 'uninitialized';
+    #
+    # Only $pid may send the frame. The same statement checks that, because a
+    # handler can fork. In the child it writes to $NOT_OPEN, which fails.
+    no warnings qw/uninitialized unopened/;
     my $wrote;
-    SWRITE: {
-        if (IS_HURD) {
-            # A named FIFO is not a socket, so it gets a plain write.
-            splice(@$queue, 0, ($wrote = send($wh, $data, MSG_DONTWAIT)) > 0);
-            splice(@$queue, 0, ($wrote = syswrite($wh, $data, $size)) > 0) if !defined($wrote) && $! == ENOTSOCK;
-        }
-        else {
-            splice(@$queue, 0, ($wrote = syswrite($wh, $data, $size)) > 0);
-        }
-
-        # $! is only meaningful when syswrite fails.
-        unless (defined $wrote) {
-            if ($! == EPIPE || (IS_WIN32 && $! == 22)) {
-                $self->{+HIT_EPIPE} = 1;
-                delete $self->{+OUT_BUFFER};
-                croak "Disconnected pipe";
-            }
-            return undef if $NONBLOCK_ERRNO{0 + $!} || (IS_WIN32 && $! == 28);    # Non-blocking, pipe full
-            redo SWRITE if $RETRY_ERRNO{0 + $!};
-            $self->throw_invalid("syswrite failed: $!");
-        }
-
-        # If nothing was written, the pipe has no room yet. If only part of the
-        # frame was written, the reader is misaligned for good.
-        return undef unless $wrote;
-        last SWRITE if $wrote == $size;
-        $self->throw_invalid("partial write: $wrote of $size bytes");
+    if (IS_HURD) {
+        # A named FIFO is not a socket, so it gets a plain write.
+        splice(@$queue, 0, ($wrote = send(($wh, $NOT_OPEN)[$$ != $pid], $data, MSG_DONTWAIT)) > 0);
+        splice(@$queue, 0, ($wrote = syswrite(($wh, $NOT_OPEN)[$$ != $pid], $data, $size)) > 0) if !defined($wrote) && $! == ENOTSOCK;
     }
+    else {
+        splice(@$queue, 0, ($wrote = syswrite(($wh, $NOT_OPEN)[$$ != $pid], $data, $size)) > 0);
+    }
+
+    # $! is only meaningful when syswrite fails.
+    unless (defined $wrote) {
+        if ($! == EPIPE || (IS_WIN32 && $! == 22)) {
+            $self->{+HIT_EPIPE} = 1;
+            delete $self->{+OUT_BUFFER};
+            croak "Disconnected pipe";
+        }
+        return undef if $NONBLOCK_ERRNO{0 + $!} || (IS_WIN32 && $! == 28);    # Non-blocking, pipe full
+        return 0 if $RETRY_ERRNO{0 + $!};
+        return undef if $$ != $pid;
+        $self->throw_invalid("syswrite failed: $!");
+    }
+
+    # If nothing was written, the pipe has no room yet. If only part of the
+    # frame was written, the reader is misaligned for good.
+    return undef unless $wrote;
+    $self->throw_invalid("partial write: $wrote of $size bytes") unless $wrote == $size;
 
     return $wrote;
 }
@@ -1063,8 +1083,14 @@ sub _out_queue {
     my $owner = "$$:$tid";
     my $queue = $self->{+OUT_BUFFER} //= [];
 
-    @$queue = () if @$queue && ($self->{+OUT_OWNER} // $owner) ne $owner;
-    $self->{+OUT_OWNER} = $owner unless @$queue;
+    if (($self->{+OUT_OWNER} //= $owner) ne $owner) {
+        # A child that a signal handler forked can return into the write of its
+        # parent, which still uses this array. So empty it and take a new one.
+        @$queue = ();
+        $queue = $self->{+OUT_BUFFER} = [];
+        delete $self->{_flushing};
+        $self->{+OUT_OWNER} = $owner;
+    }
 
     return $queue;
 }
@@ -1113,11 +1139,12 @@ sub write_message {
         # message between them, or die with only some of this message's parts
         # queued.
         my @frames;
-        my $id = $parts - 1;
+        my $pid = $$;
+        my $id  = $parts - 1;
         for (my $part = 0; $part < $parts; $part++) {
             my $bytes = substr($data, $part * $chunk, $chunk);
             my $cont  = $part ? SIZE_CONT_FLAG : 0;
-            my $header = pack("l2L2", $$, $tid, $id--, length($bytes) | $flag | $cont);
+            my $header = pack("l2L2", $pid, $tid, $id--, length($bytes) | $flag | $cont);
             push @frames => ($mixed ? _message_head($header) : $header) . $bytes;
         }
         push @$queue => @frames;

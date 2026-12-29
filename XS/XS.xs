@@ -344,7 +344,10 @@ static void drop_inherited_output(pTHX_ HV *self, int thread) {
     if (!stored) return;
 
     spv = SvPV(stored, slen);
-    if (slen != (STRLEN)len || memNE(spv, owner, len)) av_clear(queue);
+    if (slen != (STRLEN)len || memNE(spv, owner, len)) {
+        av_clear(queue);
+        (void)hv_delete(self, "_flushing", 9, G_DISCARD);
+    }
 }
 
 /* Queue a frame the same way the pure-Perl writer does. */
@@ -361,14 +364,15 @@ static void queue_frame(pTHX_ HV *self, int thread, const char *frame, STRLEN si
 
 static void flush_queue(pTHX_ HV *self, bool blocking) {
     AV *queue = out_queue(aTHX_ self, FALSE);
-    int fd = -1;
+    int fd = -1, thread;
 
     /* A signal handler that writes to this pipe while a flush is blocked would
      * otherwise send the head entry a second time and drop the next one. Its
      * parts stay queued, and this loop sends them in order. The flag is
      * removed when this scope ends, even if a handler dies. */
     if (!queue || truthy(aTHX_ self, "_flushing")) return;
-    drop_inherited_output(aTHX_ self, tid(aTHX));
+    thread = tid(aTHX);
+    drop_inherited_output(aTHX_ self, thread);
     queue = out_queue(aTHX_ self, FALSE);    /* tid() may run Perl */
     if (!queue) return;
 
@@ -385,9 +389,11 @@ static void flush_queue(pTHX_ HV *self, bool blocking) {
         /* Run the handler of a pending signal before a write that may block. A
          * signal that arrives between this check and write(2) still waits. The
          * handler can close the pipe, and another file can then get the same
-         * descriptor, so look up the queue and the descriptor again. */
+         * descriptor, so look up the queue and the descriptor again. It can
+         * also fork, and the child must not send the frames of its parent. */
         if (PL_sig_pending) {
             PERL_ASYNC_CHECK();
+            drop_inherited_output(aTHX_ self, thread);
             fd    = -1;
             queue = out_queue(aTHX_ self, FALSE);
             if (!queue || av_len(queue) < 0) break;

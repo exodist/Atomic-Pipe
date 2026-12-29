@@ -11,7 +11,7 @@ BEGIN {
     sub DB::DB { $between->() if caller eq 'Atomic::Pipe' && $countdown && !--$countdown }
 }
 use Atomic::Pipe;
-use POSIX qw/SIGUSR1 SIG_BLOCK SIG_UNBLOCK sigprocmask/;
+use POSIX qw/SIGUSR1 SIGUSR2 SIG_BLOCK SIG_UNBLOCK sigprocmask/;
 
 # A signal handler can run while an XS method calls one of the module's Perl
 # methods. This class calls $HANDLER in the methods that a read calls, so
@@ -156,6 +156,29 @@ subtest 'the handler closes the pipe during a write' => sub {
 
         is(-s $file, 0, 'nothing was written to the file that got the descriptor');
     }
+};
+
+subtest 'the handler forks during a write, and the child writes' => sub {
+    my ($r, $w) = Atomic::Pipe->pair;
+    my $child;
+
+    # With another signal waiting, the child must queue its message first.
+    local $SIG{USR2} = sub { };
+    local $SIG{USR1} = sub {
+        $child = fork // die "Could not fork: $!";
+        return if $child;
+        my $signal = blocked_signal(SIGUSR2);
+        $w->write_message((sigprocmask(SIG_UNBLOCK, $signal), 'from the child')[1]);
+        POSIX::_exit(0);
+    };
+
+    my $signal = blocked_signal(SIGUSR1);
+    $w->write_message((sigprocmask(SIG_UNBLOCK, $signal), 'from the parent')[1]);
+    waitpid($child, 0);
+    $w->close;
+
+    my @got = map { $r->read_message } 1 .. 3;
+    is([sort @got], ['from the child', 'from the parent'], 'each message arrived once');
 };
 
 done_testing;
