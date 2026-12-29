@@ -283,7 +283,7 @@ sub fill_buffer {
 
     $self->throw_invalid() if $self->{+INVALID_STATE};
 
-    my $rh = $self->{+RH} or die "Not a read handle";
+    my $rh = $self->{+RH} or croak "Not a read handle";
 
     return 0 if $self->{+EOF};
 
@@ -432,7 +432,7 @@ sub read_fifo {
     $class->_check_params(\%params);
     croak "File '$fifo' is not a pipe (-p check)" unless -p $fifo;
 
-    open(my $fh, '+<', $fifo) or die "Could not open fifo ($fifo) for reading: $!";
+    open(my $fh, '+<', $fifo) or croak "Could not open fifo ($fifo) for reading: $!";
     binmode($fh);
 
     return $class->_new_from_params(\%params, RH() => $fh);
@@ -522,7 +522,7 @@ sub new {
     $class->_check_params(\%params);
 
     my ($rh, $wh);
-    pipe($rh, $wh) or die "Could not create pipe: $!";
+    pipe($rh, $wh) or croak "Could not create pipe: $!";
 
     binmode($wh);
     binmode($rh);
@@ -537,7 +537,7 @@ sub pair {
     $class->_check_params(\%params);
 
     my ($rh, $wh);
-    pipe($rh, $wh) or die "Could not create pipe: $!";
+    pipe($rh, $wh) or croak "Could not create pipe: $!";
 
     binmode($wh);
     binmode($rh);
@@ -781,11 +781,10 @@ sub write_blocking {
         $self->_win32_set_pipe_state($val);
     }
     else {
-        my $flags = fcntl($wh, &Fcntl::F_GETFL, 0);
-        die $! unless defined $flags;
+        my $flags = fcntl($wh, &Fcntl::F_GETFL, 0) // croak "Could not read the blocking mode: $!";
         if   ($val) { $flags &= ~&Fcntl::O_NONBLOCK }
         else        { $flags |= &Fcntl::O_NONBLOCK }
-        fcntl($wh, &Fcntl::F_SETFL, $flags) || die $!;
+        fcntl($wh, &Fcntl::F_SETFL, $flags) || croak "Could not set the blocking mode: $!";
     }
 
     return $self->{+WRITE_BLOCKING};
@@ -812,7 +811,7 @@ sub blocking {
 sub size {
     my $self = shift;
     return unless defined &Fcntl::F_GETPIPE_SZ;
-    my $fh = $self->{+WH} // $self->{+RH};
+    my $fh = $self->{+WH} // $self->{+RH} // croak "The pipe is closed";
     fcntl($fh, Fcntl::F_GETPIPE_SZ(), 0);
 }
 
@@ -826,7 +825,7 @@ sub resize {
         unless defined($size) && $size =~ m/\A[0-9]+\z/ && $size > 0 && $size <= 2**31 - 1;
 
     return unless defined &Fcntl::F_SETPIPE_SZ;
-    my $fh = $self->{+WH} // $self->{+RH};
+    my $fh = $self->{+WH} // $self->{+RH} // croak "The pipe is closed";
 
     # Force numeric. fcntl(F_SETPIPE_SZ) takes a string as a buffer and fails
     # with EINVAL.
@@ -867,13 +866,15 @@ sub is_writer {
 
 sub clone_writer {
     my $self = shift;
-    open(my $fh, '>&:raw', $self->{+WH}) or die "Could not clone filehandle: $!";
+    my $wh = $self->{+WH} or croak "Not a writer";
+    open(my $fh, '>&:raw', $wh) or croak "Could not clone filehandle: $!";
     return $self->_clone(WH() => $fh);
 }
 
 sub clone_reader {
     my $self = shift;
-    open(my $fh, '<&:raw', $self->{+RH}) or die "Could not clone filehandle: $!";
+    my $rh = $self->{+RH} or croak "Not a reader";
+    open(my $fh, '<&:raw', $rh) or croak "Could not clone filehandle: $!";
     return $self->_clone(RH() => $fh);
 }
 
