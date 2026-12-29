@@ -446,18 +446,6 @@ static void consume(pTHX_ HV *self, STRLEN n) {
     store_iv(aTHX_ self, "in_buffer_size", SvCUR(buf));
 }
 
-/* Make sure n bytes are buffered, reading while reads return data. Returns
- * FALSE when they are not there. */
-static bool ensure(pTHX_ SV *self_sv, HV *self, STRLEN n) {
-    IV have = in_size(aTHX_ self);
-
-    if (have && (STRLEN)have >= n) return TRUE;
-
-    while ((STRLEN)have < n && fill_buffer(aTHX_ self_sv)) have = in_size(aTHX_ self);
-
-    return (STRLEN)have >= n;
-}
-
 typedef struct {
     I32 pid;
     I32 tid;
@@ -488,9 +476,10 @@ static bool has_errors(pTHX_ HV *self) {
 }
 
 /* Hand one part to _assemble, which handles the parts that break a message:
- * those that start over or arrive without their first part. Returns the
- * finished message (new SV) or NULL. */
-static SV *pp_assemble(pTHX_ SV *self_sv, header_t *h, const char *data) {
+ * those that start over or arrive without their first part. A signal handler
+ * can run there and read from this object, so the part leaves the buffer
+ * first. Returns the finished message (new SV) or NULL. */
+static SV *pp_assemble(pTHX_ SV *self_sv, HV *self, header_t *h, const char *data, STRLEN total) {
     SV *out = NULL;
     I32 n;
     dSP;
@@ -506,6 +495,7 @@ static SV *pp_assemble(pTHX_ SV *self_sv, header_t *h, const char *data) {
     mPUSHu(h->flags);
     mPUSHs(newSVpvn(data, h->size));
     PUTBACK;
+    consume(aTHX_ self, total);
 
     n = call_method("_assemble", G_ARRAY);
 
@@ -519,9 +509,10 @@ static SV *pp_assemble(pTHX_ SV *self_sv, header_t *h, const char *data) {
     return out;
 }
 
-/* Add one part's data to the reassembly state, as _assemble does. Returns
- * the finished message (new SV) when this was the last part, else NULL. */
-static SV *assemble(pTHX_ SV *self_sv, HV *self, header_t *h, const char *data) {
+/* Take one part, which is total bytes long, off the front of the buffer and
+ * add its data to the reassembly state, as _assemble does. Returns the
+ * finished message (new SV) when this was the last part, else NULL. */
+static SV *assemble(pTHX_ SV *self_sv, HV *self, header_t *h, const char *data, STRLEN total) {
     HV *state = sub_hash(aTHX_ self, "state");
     SV *bufs_sv = fetch(aTHX_ state, "buffers");
     HV *buffers = (bufs_sv && SvROK(bufs_sv)) ? (HV *)SvRV(bufs_sv) : NULL;
@@ -532,8 +523,11 @@ static SV *assemble(pTHX_ SV *self_sv, HV *self, header_t *h, const char *data) 
     AV *parts;
     SV *acc;
 
-    if (h->id == 0 && !cont && !(buffers && HvUSEDKEYS(buffers)))
-        return newSVpvn(data, h->size);
+    if (h->id == 0 && !cont && !(buffers && HvUSEDKEYS(buffers))) {
+        acc = newSVpvn(data, h->size);
+        consume(aTHX_ self, total);
+        return acc;
+    }
 
     tlen = my_snprintf(tag, sizeof tag, "%ld:%ld", (long)h->pid, (long)h->tid);
 
@@ -541,7 +535,7 @@ static SV *assemble(pTHX_ SV *self_sv, HV *self, header_t *h, const char *data) 
      * pending, or more of a message whose first part never came. */
     if (cont != (buffers && hv_exists(buffers, tag, tlen))
         || (orphans && SvROK(orphans) && hv_exists((HV *)SvRV(orphans), tag, tlen)))
-        return pp_assemble(aTHX_ self_sv, h, data);
+        return pp_assemble(aTHX_ self_sv, self, h, data, total);
 
     if (!buffers) buffers = sub_hash(aTHX_ state, "buffers");
     {
@@ -554,13 +548,14 @@ static SV *assemble(pTHX_ SV *self_sv, HV *self, header_t *h, const char *data) 
      * reported by the pure-Perl code. */
     if (cont) {
         SV **last = av_fetch(parts, av_len(parts), 0);
-        if (!last || SvUV(*last) != (UV)h->id + 1) return pp_assemble(aTHX_ self_sv, h, data);
+        if (!last || SvUV(*last) != (UV)h->id + 1) return pp_assemble(aTHX_ self_sv, self, h, data, total);
     }
     av_push(parts, newSVuv(h->id));
 
     acc = *hv_fetch(buffers, tag, tlen, 1);
     if (!SvOK(acc)) sv_setpvs(acc, "");
     sv_catpvn(acc, data, h->size);
+    consume(aTHX_ self, total);
 
     if (h->id != 0) return NULL;
 
@@ -576,20 +571,27 @@ static SV *assemble(pTHX_ SV *self_sv, HV *self, header_t *h, const char *data) 
  * leftover bytes and unfinished messages to the pure-Perl reader. */
 static int take_message_part(pTHX_ SV *self_sv, HV *self, SV **msg, U32 *flags) {
     header_t h;
+    SV *buf;
 
-    if (!ensure(aTHX_ self_sv, self, PSIZE)) return PART_NEED_DATA;
+    /* A signal handler can run in fill_buffer() and read from this object, so
+     * start over with whatever is in the buffer after it. */
+    for (;;) {
+        buf = in_buffer(aTHX_ self);
+        if (SvCUR(buf) >= PSIZE) {
+            parse_header(SvPVX(buf), &h);
 
-    parse_header(SvPVX(in_buffer(aTHX_ self)), &h);
+            /* Plain mode has no frame marker to find the next part by, so a size
+             * no writer could have sent means the stream is misaligned for good. */
+            if (h.size > (U32)(get_pipe_buf(aTHX) - PSIZE))
+                throw_invalid(aTHX_ self_sv, form("Impossible message part size %lu, the stream is misaligned", (unsigned long)h.size));
 
-    /* Plain mode has no frame marker to find the next part by, so a size no
-     * writer could have sent means the stream is misaligned for good. */
-    if (h.size > (U32)(get_pipe_buf(aTHX) - PSIZE))
-        throw_invalid(aTHX_ self_sv, form("Impossible message part size %lu, the stream is misaligned", (unsigned long)h.size));
+            if (SvCUR(buf) >= PSIZE + h.size) break;
+        }
 
-    if (!ensure(aTHX_ self_sv, self, PSIZE + h.size)) return PART_NEED_DATA;
+        if (!fill_buffer(aTHX_ self_sv)) return PART_NEED_DATA;
+    }
 
-    *msg = assemble(aTHX_ self_sv, self, &h, SvPVX(in_buffer(aTHX_ self)) + PSIZE);
-    consume(aTHX_ self, PSIZE + h.size);
+    *msg = assemble(aTHX_ self_sv, self, &h, SvPVX(buf) + PSIZE, PSIZE + h.size);
 
     if (!*msg) return PART_PARTIAL;
     *flags = h.flags;
@@ -671,8 +673,7 @@ static int take_frame(pTHX_ SV *self_sv, HV *self, SV *lines, mixed_result_t *re
         header_t h;
         parse_header(pv + 2, &h);
         if (have >= MESSAGE_HEAD + h.size) {
-            SV *msg = assemble(aTHX_ self_sv, self, &h, pv + MESSAGE_HEAD);
-            consume(aTHX_ self, MESSAGE_HEAD + h.size);
+            SV *msg = assemble(aTHX_ self_sv, self, &h, pv + MESSAGE_HEAD, MESSAGE_HEAD + h.size);
             if (!msg) return TAKE_PROGRESS;
             mixed_message(aTHX_ sv_2mortal(msg), h.flags, res);
             return TAKE_ITEM;

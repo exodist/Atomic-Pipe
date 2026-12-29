@@ -239,7 +239,8 @@ sub _check_partials {
 
     my ($expired, $wait) = (0, undef);
     for my $tag (sort keys %$buffers) {
-        my $parts = @{$state->{parts}->{$tag}};
+        my $list  = $state->{parts}->{$tag} or next;    # a signal handler has read the rest
+        my $parts = @$list;
         my $rec   = $watch->{$tag};
         $rec = $watch->{$tag} = {parts => $parts, read => $read} unless $rec && $rec->{parts} == $parts;
         $rec->{start} //= $now if $drained || $read - $rec->{read} >= $cycle;
