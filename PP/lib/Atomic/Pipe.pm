@@ -1376,7 +1376,7 @@ unless (IS_WIN32 || $ENV{ATOMIC_PIPE_NO_XS}) {
     if (eval { require Atomic::Pipe::XS; 1 } && ($Atomic::Pipe::XS::ABI_VERSION // 0) == 3) {
         no strict 'refs';
         no warnings 'redefine';
-        for my $name (qw/write_message write_burst read_message get_line_burst_or_data/) {
+        for my $name (qw/write_message write_burst fill_buffer read_message get_line_burst_or_data/) {
             *{"_pp_$name"} = \&{$name};
             *{$name} = \&{"Atomic::Pipe::XS::$name"};
         }
@@ -1775,7 +1775,7 @@ B<NOTES:>
 
 =item 1.
 
-The XS backend replaces C<write_message()>, C<write_burst()>,
+The XS backend replaces C<write_message()>, C<write_burst()>, C<fill_buffer()>,
 C<read_message()>, and C<get_line_burst_or_data()>.
 
 =item 2.
@@ -2214,11 +2214,12 @@ A call can go over the limit by up to C<read_size()> bytes.
 
 =item $p->use_io_select($bool)
 
-Returns 1 if C<fill_buffer()> waits for data with L<IO::Select>, and 0 if it
-uses a plain C<sysread()>. Either way, a blocking read keeps waiting when a
-signal handler returns. When given a value, it sets the value first. It
-croaks if asked to turn it on when IO::Select is not installed, or to turn it
-off while C<partial_timeout()> is set.
+Returns 1 if C<fill_buffer()> waits for data with L<IO::Select>, or with
+C<poll()> in the XS backend, and 0 if it uses a plain C<sysread()>. Either way,
+a blocking read keeps waiting when a signal handler returns. When given a
+value, it sets the value first. It croaks if asked to turn it on when
+IO::Select is not installed, or to turn it off while C<partial_timeout()> is
+set.
 
 The default is 1 when IO::Select is installed, except on Windows. A
 non-blocking reader on Windows checks the pipe with C<PeekNamedPipe()>

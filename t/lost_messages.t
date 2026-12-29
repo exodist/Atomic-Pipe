@@ -82,7 +82,7 @@ subtest plain => sub {
         $w->close;
 
         like(dies { $r->read_message }, qr/Impossible message part size/, "the misaligned stream croaks");
-        like(dies { $r->read_message }, qr/invalid state/,                "and stays invalid");
+        like(dies { $r->$_() }, qr/invalid state/, "after that, $_() croaks") for qw/read_message fill_buffer eof/;
     };
 };
 

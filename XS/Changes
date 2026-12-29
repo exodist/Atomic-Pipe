@@ -12,6 +12,7 @@
     - Reading bursts and short messages in mixed data mode takes about 25% less CPU time, and reading lines about 10%.
     - Support the no_read option of get_line_burst_or_data().
     - Writing short messages and bursts takes 5% to 10% less CPU time. Output that a non-blocking writer queues while the pipe is full takes more.
+    - fill_buffer() is now in C. A read that brings only one line, or finds the pipe empty, takes about 60% less CPU time.
 
 0.004     2026-12-27 10:53:30-08:00 America/Los_Angeles
 

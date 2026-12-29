@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <poll.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -14,9 +15,10 @@
 
 /* Agent Note: every method here works on the same hash keys as the pure-Perl
  * code in Atomic::Pipe, and calls back into it for anything off the hot path:
- * fill_buffer, flush, throw_invalid, _assemble for parts that break a message,
- * and the saved _pp_* methods for debug reads, lost messages, and writes while
- * earlier output waits. ABI_VERSION in Atomic::Pipe::XS covers that contract. */
+ * flush, throw_invalid, _assemble for parts that break a message, and the saved
+ * _pp_* methods for debug reads, failed reads, partial_timeout, lost messages,
+ * and writes while earlier output waits. ABI_VERSION in Atomic::Pipe::XS covers
+ * that contract. */
 
 #define PSIZE          16
 #define SIZE_UTF8_FLAG 0x40000000U
@@ -122,6 +124,7 @@ static void throw_invalid(pTHX_ HV *self, const char *msg) {
     croak("throw_invalid returned");
 }
 
+/* A method call, because a subclass may override fill_buffer(). */
 static IV fill_buffer(pTHX_ HV *self) {
     SV *got = call_self(aTHX_ self_ref(aTHX_ self), "fill_buffer", NULL, G_SCALAR);
     IV out = SvIV(got);
@@ -302,6 +305,57 @@ static SV *in_buffer(pTHX_ HV *self) {
     if (!SvOK(buf)) sv_setpvs(buf, "");
     (void)SvPV_force_nolen(buf);
     return buf;
+}
+
+/* One read into the input buffer, as the pure-Perl fill_buffer() does it.
+ * Returns the number of bytes, or -1 for what that code has to do: report an
+ * error, watch a partial_timeout, or read without select(). poll() does the
+ * waiting, because other handles can share the blocking mode of this one. */
+static IV read_pipe(pTHX_ HV *self) {
+    SV *blocking  = fetch(aTHX_ self, "read_blocking");
+    SV *io_select = fetch(aTHX_ self, "use_io_select");
+    int timeout   = !blocking || SvTRUE(blocking) ? -1 : 0;
+    IV size       = fetch_iv(aTHX_ self, "read_size");
+
+    if (size < 0 || (io_select && !SvTRUE(io_select)) || truthy(aTHX_ self, "partial_timeout") || fetch(aTHX_ self, "invalid_state"))
+        return -1;
+    if (!size) size = 65536;    /* the default of read_size() */
+
+    for (;;) {
+        SV *rh, *buf;
+        IO *io;
+        struct pollfd pfd;
+        ssize_t got;
+
+        /* A signal handler can close this pipe or read from it, so look up the
+         * handle and the buffer after this. */
+        PERL_ASYNC_CHECK();
+        rh = fetch(aTHX_ self, "rh");
+        if (!rh) return -1;
+        if (truthy(aTHX_ self, "eof")) return 0;
+
+        io         = sv_2io(rh);
+        pfd.fd     = PerlIO_fileno(IoIFP(io));
+        pfd.events = POLLIN;
+        if (pfd.fd < 0) return -1;    /* poll() would ignore it */
+
+        got = poll(&pfd, 1, timeout);
+        if (got == 0) return 0;
+        if (got > 0) {
+            buf = in_buffer(aTHX_ self);
+            got = read(pfd.fd, SvGROW(buf, SvCUR(buf) + size + 1) + SvCUR(buf), size);
+            if (got > 0) {
+                SvCUR_set(buf, SvCUR(buf) + got);
+                *SvEND(buf) = '\0';
+                /* In taint mode, perl's own reads mark the data like this. */
+                if (!(IoFLAGS(io) & IOf_UNTAINT)) SvTAINTED_on(buf);
+                return got;
+            }
+            if (got == 0) store_iv(aTHX_ self, "eof", 1);
+            if (got == 0 || errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+        }
+        if (errno != EINTR) return -1;
+    }
 }
 
 typedef struct {
@@ -764,6 +818,17 @@ write_burst(self_sv, data_sv = &PL_sv_undef, ...)
 
         SP = PL_stack_base + ax - 1;
         XPUSHs(sv_2mortal(newSViv(1)));
+    }
+
+void
+fill_buffer(self_sv, ...)
+        SV *self_sv
+    PPCODE:
+    {
+        HV *self = self_hash(aTHX_ self_sv);
+        IV got   = read_pipe(aTHX_ self);
+        if (got < 0) XSRETURN(delegate(aTHX_ self, &ST(0), items, "_pp_fill_buffer", GIMME_V));
+        XSRETURN_IV(got);
     }
 
 void
