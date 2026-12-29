@@ -1,6 +1,7 @@
 {{$NEXT}}
 
     - Fix the documented loop for lost messages. On any other error, such as a closed handle, the loop never ended, so update code that you copied from it.
+    - Document that you must call flush(blocking => 1) before you write with a clone in the same thread. A plain flush() can leave parts queued, and that message is lost.
 
 0.037     2026-12-27 17:31:54-08:00 America/Los_Angeles
 

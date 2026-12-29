@@ -2298,10 +2298,14 @@ timeout set with C<partial_timeout()> passes for a pending message.
 
 =head3 RESIZING THE PIPE BUFFER
 
-On Linux these get and set the size of the pipe buffer. Where that is not
-supported, C<size()>, C<resize()> and C<resize_or_max()> do nothing and
-return undef (an empty list in list context). C<max_size()> still returns a
-number there.
+With a larger pipe buffer, writers can send more before they have to wait for
+the reader:
+
+    $w->resize($w->max_size);
+
+Resizing needs Linux and perl 5.22 or later. Elsewhere C<size()>, C<resize()>
+and C<resize_or_max()> do nothing and return undef (an empty list in list
+context), and C<max_size()> still returns a number.
 
 B<NOTES:>
 
@@ -2309,9 +2313,8 @@ B<NOTES:>
 
 =item 1.
 
-The pipe buffer size is not C<PIPE_BUF>, which cannot change. It limits how
-much data can wait in the pipe before writers block, not the size of an
-atomic write.
+Resizing does not change C<PIPE_BUF>, so the largest atomic write stays the
+same.
 
 =back
 
@@ -2329,19 +2332,33 @@ C</proc/sys/fs/pipe-max-size>. Where that cannot be read, it returns 1MB.
 =item $bytes = $p->resize($bytes)
 
 Asks to set the pipe buffer to C<$bytes>. Returns the new size, which the
-kernel may round up, or undef if the kernel refuses. Call C<size()> afterward
-to check. Croaks unless C<$bytes> is a whole number from 1 to 2**31-1.
+kernel may round up, or undef if the kernel refuses. Croaks unless C<$bytes>
+is a whole number from 1 to 2**31-1.
 
 =item $bytes = $p->resize_or_max($bytes)
 
-Like C<resize()>, but uses C<max_size()> instead when C<$bytes> is larger.
+Asks to set the pipe buffer to C<$bytes>, or to C<max_size()> if C<$bytes> is
+larger than that. Returns the new size, or undef if the kernel refuses.
 
 =back
 
 =head3 SPLITTING THE PIPE INTO READER AND WRITER
 
-An object from C<new()> holds both ends of the pipe. These methods split it
-into a reader and a writer.
+An object from C<new()> holds both ends of the pipe. After a fork, call
+C<reader()> in one process and C<writer()> in the other, so that each process
+keeps only one end:
+
+    my $p = Atomic::Pipe->new;
+
+    my $pid = fork // die "Could not fork: $!";
+    if (!$pid) {
+        $p->writer;
+        $p->write_message("Hello from the child");
+        exit 0;
+    }
+
+    $p->reader;
+    my $msg = $p->read_message;
 
 =over 4
 
@@ -2355,68 +2372,48 @@ Returns 1 if this object has only the write handle, and undef otherwise.
 
 =item $r = $p->clone_reader
 
-Returns a new reader on a copy of the read handle. The clone keeps mixed data
-mode, C<read_size()>, C<max_read()>, C<use_io_select()>,
-C<partial_timeout()>, and the blocking setting. The two handles share one
-O_NONBLOCK flag, so setting the blocking mode on one object changes the
-other's handle too. Each object still keeps its own setting, which decides
-whether it waits for data, so set the mode on both.
-
 =item $w = $p->clone_writer
 
-Returns a new writer on a copy of the write handle. The clone keeps mixed data
-mode, C<read_size()>, C<max_read()>, C<use_io_select()>, and the blocking
-setting. The two handles share one O_NONBLOCK flag, so setting the blocking
-mode on one object changes the other's handle too. Each object still keeps its
-own setting, which decides whether it waits for room, so set the mode on both.
+Return a new reader or writer on a copy of the handle, with the settings of
+the original object. Both die if the object does not have that handle.
 
 B<NOTES:>
 
 =over 4
 
 =item 1.
+
+Read with only one of the two readers. If you read with both, messages can be
+lost or damaged. A clone does not get data that the original has already taken
+out of the pipe.
+
+=item 2.
+
+Set the same blocking mode on the original and the clone, because their handles
+share one mode. Otherwise a writer that you set not to block can still block.
+
+=item 3.
 
 Messages from the clone and the original carry the same process and thread
 id, so the reader cannot tell them apart. If one object still has queued
 output (see C<pending_output()>) and you write a message with the other in
 the same thread, the reader reports the unfinished message as lost. Call
-C<flush()> on the first object before writing with the second. This applies
-to any two objects that write to one pipe from one thread.
+C<< flush(blocking => 1) >> on the first object before writing with the
+second. This applies to any two objects that write to one pipe from one
+thread.
 
 =back
 
 =item $p->reader
 
-Closes the write handle, leaving this object a reader only. It first sends any
-output queued by non-blocking writes, blocking until that is sent. Croaks if
+Closes the write handle, so this object is only a reader. It first sends any
+output queued by non-blocking writes, and blocks until that is sent. Croaks if
 this object is already only a writer.
-
-B<NOTES:>
-
-=over 4
-
-=item 1.
-
-If no other object holds the write handle, nothing can write to the pipe
-after this.
-
-=back
 
 =item $p->writer
 
-Closes the read handle, leaving this object a writer only. Croaks if this
+Closes the read handle, so this object is only a writer. Croaks if this
 object is already only a reader.
-
-B<NOTES:>
-
-=over 4
-
-=item 1.
-
-If no other object holds the read handle, nothing can read from the pipe
-after this.
-
-=back
 
 =back
 
