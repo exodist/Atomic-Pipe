@@ -66,6 +66,8 @@ package Changing::Path {
     use overload '""' => sub { my ($self) = @_; return @$self > 1 ? shift @$self : $self->[0] };
 }
 
+like(dies { Atomic::Pipe->$_($fifo, compression => 1) }, qr/Unknown option 'compression'/, "$_() rejects an unknown option") for qw/read_fifo write_fifo/;
+
 subtest 'the FIFO is removed just before write_fifo() opens it' => sub {
     my $missing = File::Spec->catfile($tempdir, 'missing');
     my $path    = bless [$fifo, $missing], 'Changing::Path';
