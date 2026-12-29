@@ -30,4 +30,9 @@ is(0 + $!, ENOENT,   'DESTROY preserved $!');
 is($@,     "precious", 'DESTROY preserved $@');
 is($?,     42 << 8,  'DESTROY preserved $?');
 
+($r, $w) = Atomic::Pipe->pair;
+$@ = "precious";
+$w->close;
+is($@, "precious", 'close() preserved $@');
+
 done_testing;

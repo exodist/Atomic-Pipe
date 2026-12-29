@@ -919,6 +919,7 @@ sub close {
     # Close both handles even if the final flush croaks, then rethrow.
     my $err;
     if ($self->{+WH}) {
+        local $@;    # keep the caller's error
         eval { $self->_flush_before_close; 1 } or $err = $@;
         close(delete $self->{+WH});
     }
