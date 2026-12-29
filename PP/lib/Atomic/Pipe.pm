@@ -7,7 +7,10 @@ our $VERSION = '0.038';
 use IO::Handle();
 use Fcntl();
 
+# A __DIE__ hook of the program must not report what an eval in this file
+# catches while the module loads.
 BEGIN {
+    local $SIG{__DIE__};
     if (eval { require IO::Select; 1 }) {
         *HAVE_IO_SELECT = sub() { 1 };
     }
@@ -33,6 +36,8 @@ BEGIN {
 }
 
 BEGIN {
+    local $SIG{__DIE__};
+
     # POSIX says writes of 512 or less are atomic, but some platforms allow for
     # larger ones.
     require POSIX;
@@ -1414,7 +1419,7 @@ sub _extract_message {
 # _pp_<name> for the XS code to call on debug reads.
 my $BACKEND = 'PP';
 unless (IS_WIN32 || $ENV{ATOMIC_PIPE_NO_XS}) {
-    local $@;
+    local ($@, $SIG{__DIE__});
     if (eval { require Atomic::Pipe::XS; 1 } && ($Atomic::Pipe::XS::ABI_VERSION // 0) == 2) {
         no strict 'refs';
         no warnings 'redefine';
