@@ -181,4 +181,20 @@ subtest 'the handler forks during a write, and the child writes' => sub {
     is([sort @got], ['from the child', 'from the parent'], 'each message arrived once');
 };
 
+subtest 'the handler of SIGPIPE dies' => sub {
+    local $SIG{PIPE} = sub { die "from the handler\n" };
+
+    for my $method (qw/write_message write_burst/) {
+        my ($r, $w) = Atomic::Pipe->pair;
+        $r->close;
+
+        my $caught;
+        my $escaped = dies {
+            $caught = dies { $w->$method('hello') }
+        };
+        is($caught,  "from the handler\n", "an eval around $method catches the error");
+        is($escaped, undef,                "the handler does not run after $method");
+    }
+};
+
 done_testing;

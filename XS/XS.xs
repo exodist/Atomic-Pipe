@@ -248,8 +248,8 @@ static int tid(pTHX) {
 #define FRAME_WRITTEN     1
 
 /* Write one frame with a single write(2). A signal handler that dies must not
- * abandon parts that are not queued yet, so handlers do not run here. The
- * caller gets FRAME_INTERRUPTED instead. A caller that takes the frame from
+ * abandon parts that are not queued yet, so no handler runs before a write.
+ * The caller gets FRAME_INTERRUPTED instead. A caller that takes the frame from
  * the head of a queue passes that queue, and write_frame() removes the frame
  * from it before croaking on a partial write. */
 static int write_frame(pTHX_ HV *self, int fd, const char *frame, STRLEN size, AV *queue) {
@@ -271,6 +271,9 @@ static int write_frame(pTHX_ HV *self, int fd, const char *frame, STRLEN size, A
         if (errno == EPIPE) {
             store_iv(aTHX_ self, "hit_epipe", 1);
             (void)hv_delete(self, "out_buffer", 10, G_DISCARD);
+            /* Run a SIGPIPE handler now. If it dies, an eval around the write
+             * must catch that. */
+            PERL_ASYNC_CHECK();
             croak("Disconnected pipe");
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) return FRAME_FULL;
