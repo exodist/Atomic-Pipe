@@ -24,9 +24,19 @@ package Handled::Pipe {
     sub _assemble { my $self = shift; handle(); return $self->SUPER::_assemble(@_) }
 }
 
+# The writer calls Perl code to get the text of such an object.
+package Handled::Text {
+    use overload '""' => sub { $_[0]->(); 'hello' }, '&{}' => sub { ${$_[0]} };
+    sub new { my ($class, $code) = @_; return bless \$code, $class }
+}
+
 for my $mixed (0, 1) {
-    my $mode = $mixed ? 'mixed data mode' : 'plain mode';
-    my $read = sub { my ($r) = @_; my @got = $mixed ? $r->get_line_burst_or_data : $r->read_message; return $got[-1] };
+    my $mode   = $mixed ? 'mixed data mode'        : 'plain mode';
+    my $method = $mixed ? 'get_line_burst_or_data' : 'read_message';
+    my $read   = sub { my @got = $_[0]->$method; return $got[-1] };    # without a copy of the reference
+    my $error  = sub {
+        eval { $_[0]->$read->{reason} } // $@;
+    };
 
     # A new pipe, and the bytes that a writer sends for these messages
     my $setup = sub {
@@ -55,8 +65,7 @@ for my $mixed (0, 1) {
         $r->fill_buffer;
 
         $Handled::Pipe::HANDLER = sub { $nested = $read->($r) };
-        my $lost = eval { $read->($r)->{reason} } // $@;
-        like($lost, qr/the first part never arrived/, 'a damaged message is reported once');
+        like($error->($r), qr/the first part never arrived/, 'a damaged message is reported once');
         is($nested,     'good', 'the handler got the message after it');
         is($read->($r), 'last', 'the next read gets the last message');
         is($read->($r), undef,  'nothing else');
@@ -82,6 +91,30 @@ for my $mixed (0, 1) {
             push @wrong => "statement $statement: got '$got'" unless $got eq 'hello, big';
         }
         is(\@wrong, [], 'each message arrives once');
+    };
+
+    subtest "$mode, the handler drops the last reference to the object" => sub {
+        my %pipe;
+        ($pipe{r}, my $w) = $setup->();
+        $w->write_message('hello');
+        $Handled::Pipe::HANDLER = sub { delete $pipe{r} };
+        is($read->($pipe{r}), 'hello', 'the read goes on');
+        is(\%pipe,            {},      'the handler dropped the reader');
+
+        ($pipe{r}, $w, my $bytes) = $setup->('x' x $w->PIPE_BUF);
+        syswrite($w->wh, substr($bytes, 0, $w->PIPE_BUF));
+        $w->close;
+        $pipe{r}->fill_buffer;
+        $Handled::Pipe::HANDLER = sub { delete $pipe{r} };
+        like($error->($pipe{r}), qr/the pipe closed before the message finished/, 'a read reports an unfinished message');
+
+        (my $r, $pipe{w}) = $setup->();
+        my $text = Handled::Text->new(sub { delete $pipe{w} });
+        is($pipe{w}->write_message($text), 1,       'a write goes on');
+        is(\%pipe,                         {},      'the handler dropped the writer');
+        is($read->($r),                    'hello', 'the message arrived');
+        is($read->($r),                    undef,   'nothing else');
+        ok($r->eof, 'the writer was closed');
     };
 }
 

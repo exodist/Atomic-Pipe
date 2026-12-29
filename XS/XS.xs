@@ -75,10 +75,17 @@ static HV *sub_hash(pTHX_ HV *hv, const char *key) {
     return (HV *)SvRV(slot);
 }
 
+/* The object's hash. A signal handler may undef or replace the variable that
+ * the method was called on, so hold the hash until the call has ended. */
 static HV *self_hash(pTHX_ SV *self) {
     if (!SvROK(self) || SvTYPE(SvRV(self)) != SVt_PVHV)
         croak("Atomic::Pipe method called on a non-object");
-    return (HV *)SvRV(self);
+    return (HV *)sv_2mortal(SvREFCNT_inc_simple_NN(SvRV(self)));
+}
+
+/* A new reference to the object, to call Perl code with. */
+static SV *self_ref(pTHX_ HV *self) {
+    return sv_2mortal(newRV_inc((SV *)self));
 }
 
 /* Call $self->$method(@args) in scalar context and return the result as a
@@ -107,13 +114,13 @@ static SV *call_self(pTHX_ SV *self, const char *method, SV *arg1, SV *arg2, I32
     return out;
 }
 
-static void throw_invalid(pTHX_ SV *self, const char *msg) {
-    call_self(aTHX_ self, "throw_invalid", sv_2mortal(newSVpv(msg, 0)), NULL, G_VOID | G_DISCARD);
+static void throw_invalid(pTHX_ HV *self, const char *msg) {
+    call_self(aTHX_ self_ref(aTHX_ self), "throw_invalid", sv_2mortal(newSVpv(msg, 0)), NULL, G_VOID | G_DISCARD);
     croak("throw_invalid returned");
 }
 
-static IV fill_buffer(pTHX_ SV *self) {
-    SV *got = call_self(aTHX_ self, "fill_buffer", NULL, NULL, G_SCALAR);
+static IV fill_buffer(pTHX_ HV *self) {
+    SV *got = call_self(aTHX_ self_ref(aTHX_ self), "fill_buffer", NULL, NULL, G_SCALAR);
     IV out = SvIV(got);
     SvREFCNT_dec(got);
     return out;
@@ -121,8 +128,9 @@ static IV fill_buffer(pTHX_ SV *self) {
 
 /* Re-dispatch the current call to a saved pure-Perl method. The arguments are
  * already on the stack starting at base; results land there too. */
-static I32 delegate(pTHX_ SV **base, I32 items, const char *method, I32 gimme) {
+static I32 delegate(pTHX_ HV *self, SV **base, I32 items, const char *method, I32 gimme) {
     SV **sp = base - 1;
+    base[0] = self_ref(aTHX_ self);
     PUSHMARK(sp);
     sp += items;
     PUTBACK;
@@ -245,7 +253,7 @@ static int tid(pTHX) {
  * get FRAME_INTERRUPTED instead. Callers that take the frame from the head of
  * a queue pass that queue, and write_frame() removes the frame from it before
  * croaking on a partial write. */
-static int write_frame(pTHX_ SV *self_sv, HV *self, int fd, const char *frame, STRLEN size, bool dispatch, AV *queue) {
+static int write_frame(pTHX_ HV *self, int fd, const char *frame, STRLEN size, bool dispatch, AV *queue) {
     if (truthy(aTHX_ self, "hit_epipe")) croak("Disconnected pipe");
 
     for (;;) {
@@ -286,7 +294,7 @@ static int write_frame(pTHX_ SV *self_sv, HV *self, int fd, const char *frame, S
                 continue;
             }
             SETERRNO(errno, 0);
-            throw_invalid(aTHX_ self_sv, form("syswrite failed: %s", Strerror(errno)));
+            throw_invalid(aTHX_ self, form("syswrite failed: %s", Strerror(errno)));
         }
 
         /* If nothing was written, the pipe has no room yet. If only part of the
@@ -295,7 +303,7 @@ static int write_frame(pTHX_ SV *self_sv, HV *self, int fd, const char *frame, S
         if (wrote == 0) return FRAME_FULL;
         if ((STRLEN)wrote == size) return FRAME_WRITTEN;
         if (queue) SvREFCNT_dec(av_shift(queue));
-        throw_invalid(aTHX_ self_sv, form("partial write: %ld of %ld bytes", (long)wrote, (long)size));
+        throw_invalid(aTHX_ self, form("partial write: %ld of %ld bytes", (long)wrote, (long)size));
     }
 }
 
@@ -369,7 +377,7 @@ static void queue_frame(pTHX_ HV *self, int thread, const char *frame, STRLEN si
     av_push(queue, newSVpvn(frame, size));
 }
 
-static void flush_queue(pTHX_ SV *self_sv, HV *self, bool blocking) {
+static void flush_queue(pTHX_ HV *self, bool blocking) {
     AV *queue = out_queue(aTHX_ self, FALSE);
     int fd = -1;
 
@@ -396,7 +404,7 @@ static void flush_queue(pTHX_ SV *self_sv, HV *self, bool blocking) {
 
         if (fd < 0) fd = write_fd(aTHX_ self);
 
-        if (write_frame(aTHX_ self_sv, self, fd, frame, size, TRUE, queue) != FRAME_WRITTEN) {
+        if (write_frame(aTHX_ self, fd, frame, size, TRUE, queue) != FRAME_WRITTEN) {
             if (!blocking) break;
             wait_for_room();
             continue;
@@ -411,10 +419,10 @@ static void flush_queue(pTHX_ SV *self_sv, HV *self, bool blocking) {
 /* Send one frame now, or queue it behind earlier output. Returns FALSE
  * once it had to queue (a full non-blocking pipe, or a signal arrived), after
  * which every later frame is queued too and flush_queue() sends them. */
-static bool send_frame(pTHX_ SV *self_sv, HV *self, int fd, int thread, bool blocking, bool queue_only, const char *frame, STRLEN size) {
+static bool send_frame(pTHX_ HV *self, int fd, int thread, bool blocking, bool queue_only, const char *frame, STRLEN size) {
     if (!queue_only) {
         for (;;) {
-            int got = write_frame(aTHX_ self_sv, self, fd, frame, size, FALSE, NULL);
+            int got = write_frame(aTHX_ self, fd, frame, size, FALSE, NULL);
             if (got == FRAME_WRITTEN) return TRUE;
             if (got == FRAME_INTERRUPTED || !blocking) break;
             wait_for_room();
@@ -479,7 +487,7 @@ static bool has_errors(pTHX_ HV *self) {
  * those that start over or arrive without their first part. A signal handler
  * can run there and read from this object, so the part leaves the buffer
  * first. Returns the finished message (new SV) or NULL. */
-static SV *pp_assemble(pTHX_ SV *self_sv, HV *self, header_t *h, const char *data, STRLEN total) {
+static SV *pp_assemble(pTHX_ HV *self, header_t *h, const char *data, STRLEN total) {
     SV *out = NULL;
     I32 n;
     dSP;
@@ -488,7 +496,7 @@ static SV *pp_assemble(pTHX_ SV *self_sv, HV *self, header_t *h, const char *dat
     SAVETMPS;
     PUSHMARK(SP);
     EXTEND(SP, 6);
-    PUSHs(self_sv);
+    PUSHs(self_ref(aTHX_ self));
     mPUSHi(h->pid);
     mPUSHi(h->tid);
     mPUSHu(h->id);
@@ -512,7 +520,7 @@ static SV *pp_assemble(pTHX_ SV *self_sv, HV *self, header_t *h, const char *dat
 /* Take one part, which is total bytes long, off the front of the buffer and
  * add its data to the reassembly state, as _assemble does. Returns the
  * finished message (new SV) when this was the last part, else NULL. */
-static SV *assemble(pTHX_ SV *self_sv, HV *self, header_t *h, const char *data, STRLEN total) {
+static SV *assemble(pTHX_ HV *self, header_t *h, const char *data, STRLEN total) {
     HV *state = sub_hash(aTHX_ self, "state");
     SV *bufs_sv = fetch(aTHX_ state, "buffers");
     HV *buffers = (bufs_sv && SvROK(bufs_sv)) ? (HV *)SvRV(bufs_sv) : NULL;
@@ -535,7 +543,7 @@ static SV *assemble(pTHX_ SV *self_sv, HV *self, header_t *h, const char *data, 
      * pending, or more of a message whose first part never came. */
     if (cont != (buffers && hv_exists(buffers, tag, tlen))
         || (orphans && SvROK(orphans) && hv_exists((HV *)SvRV(orphans), tag, tlen)))
-        return pp_assemble(aTHX_ self_sv, self, h, data, total);
+        return pp_assemble(aTHX_ self, h, data, total);
 
     if (!buffers) buffers = sub_hash(aTHX_ state, "buffers");
     {
@@ -548,7 +556,7 @@ static SV *assemble(pTHX_ SV *self_sv, HV *self, header_t *h, const char *data, 
      * reported by the pure-Perl code. */
     if (cont) {
         SV **last = av_fetch(parts, av_len(parts), 0);
-        if (!last || SvUV(*last) != (UV)h->id + 1) return pp_assemble(aTHX_ self_sv, self, h, data, total);
+        if (!last || SvUV(*last) != (UV)h->id + 1) return pp_assemble(aTHX_ self, h, data, total);
     }
     av_push(parts, newSVuv(h->id));
 
@@ -569,7 +577,7 @@ static SV *assemble(pTHX_ SV *self_sv, HV *self, header_t *h, const char *data, 
  * nothing is held in state between calls. Sets *msg (new SV) and *flags when
  * a message completes. PART_NEED_DATA at EOF leaves the reporting of
  * leftover bytes and unfinished messages to the pure-Perl reader. */
-static int take_message_part(pTHX_ SV *self_sv, HV *self, SV **msg, U32 *flags) {
+static int take_message_part(pTHX_ HV *self, SV **msg, U32 *flags) {
     header_t h;
     SV *buf;
 
@@ -583,15 +591,15 @@ static int take_message_part(pTHX_ SV *self_sv, HV *self, SV **msg, U32 *flags) 
             /* Plain mode has no frame marker to find the next part by, so a size
              * no writer could have sent means the stream is misaligned for good. */
             if (h.size > (U32)(get_pipe_buf(aTHX) - PSIZE))
-                throw_invalid(aTHX_ self_sv, form("Impossible message part size %lu, the stream is misaligned", (unsigned long)h.size));
+                throw_invalid(aTHX_ self, form("Impossible message part size %lu, the stream is misaligned", (unsigned long)h.size));
 
             if (SvCUR(buf) >= PSIZE + h.size) break;
         }
 
-        if (!fill_buffer(aTHX_ self_sv)) return PART_NEED_DATA;
+        if (!fill_buffer(aTHX_ self)) return PART_NEED_DATA;
     }
 
-    *msg = assemble(aTHX_ self_sv, self, &h, SvPVX(buf) + PSIZE, PSIZE + h.size);
+    *msg = assemble(aTHX_ self, &h, SvPVX(buf) + PSIZE, PSIZE + h.size);
 
     if (!*msg) return PART_PARTIAL;
     *flags = h.flags;
@@ -643,7 +651,7 @@ static bool frame_ok(pTHX_ const char *pv, char type) {
  * starts with FRAME_START. At EOF this never returns TAKE_NEED: a frame cut
  * short returns TAKE_DELEGATE for the pure-Perl reader to report, and a
  * FRAME_START that does not start a frame is line data. */
-static int take_frame(pTHX_ SV *self_sv, HV *self, SV *lines, mixed_result_t *res) {
+static int take_frame(pTHX_ HV *self, SV *lines, mixed_result_t *res) {
     SV *buf = in_buffer(aTHX_ self);
     const char *pv = SvPVX(buf);
     STRLEN have = SvCUR(buf);
@@ -673,7 +681,7 @@ static int take_frame(pTHX_ SV *self_sv, HV *self, SV *lines, mixed_result_t *re
         header_t h;
         parse_header(pv + 2, &h);
         if (have >= MESSAGE_HEAD + h.size) {
-            SV *msg = assemble(aTHX_ self_sv, self, &h, pv + MESSAGE_HEAD, MESSAGE_HEAD + h.size);
+            SV *msg = assemble(aTHX_ self, &h, pv + MESSAGE_HEAD, MESSAGE_HEAD + h.size);
             if (!msg) return TAKE_PROGRESS;
             mixed_message(aTHX_ sv_2mortal(msg), h.flags, res);
             return TAKE_ITEM;
@@ -690,7 +698,7 @@ static int take_frame(pTHX_ SV *self_sv, HV *self, SV *lines, mixed_result_t *re
 
 /* One get_line_burst_or_data() step. Returns TRUE when there is an error to
  * report, which the pure-Perl reader does from the same state. */
-static bool mixed_step(pTHX_ SV *self_sv, HV *self, bool peek_line, mixed_result_t *res) {
+static bool mixed_step(pTHX_ HV *self, bool peek_line, mixed_result_t *res) {
     SV *mb_sv = fetch_lv(aTHX_ self, "mixed_buffer");
     SV *lines;
     /* An empty list tells a blocking caller the pipe is at EOF, so only a
@@ -759,14 +767,14 @@ static bool mixed_step(pTHX_ SV *self_sv, HV *self, bool peek_line, mixed_result
         }
 
         if (have) {
-            int got = take_frame(aTHX_ self_sv, self, lines, res);
+            int got = take_frame(aTHX_ self, lines, res);
             if (got == TAKE_ITEM) return FALSE;
             if (got == TAKE_DELEGATE) return TRUE;
             if (got == TAKE_PROGRESS) continue;
         }
 
         if (limit <= 0 || nread < limit) {
-            IV got = fill_buffer(aTHX_ self_sv);
+            IV got = fill_buffer(aTHX_ self);
             nread += got;
             if (got) continue;
         }
@@ -865,12 +873,12 @@ write_message(self_sv, data_sv = &PL_sv_undef)
             }
             Copy(data + p * chunk, at, size, char); at += size;
 
-            if (!send_frame(aTHX_ self_sv, self, fd, thread, blocking, queue_only, frame, at - frame))
+            if (!send_frame(aTHX_ self, fd, thread, blocking, queue_only, frame, at - frame))
                 queue_only = TRUE;
         }
 
         queue = out_queue(aTHX_ self, FALSE);
-        if (queue && av_len(queue) >= 0) flush_queue(aTHX_ self_sv, self, blocking);
+        if (queue && av_len(queue) >= 0) flush_queue(aTHX_ self, blocking);
 
         SP = PL_stack_base + ax - 1;
         XPUSHs(sv_2mortal(newSVuv(parts)));
@@ -927,9 +935,9 @@ write_burst(self_sv, data_sv)
             XSRETURN_IV(1);
         }
 
-        send_frame(aTHX_ self_sv, self, write_fd(aTHX_ self), thread, blocking, queue && av_len(queue) >= 0, data, dlen);
+        send_frame(aTHX_ self, write_fd(aTHX_ self), thread, blocking, queue && av_len(queue) >= 0, data, dlen);
         queue = out_queue(aTHX_ self, FALSE);
-        if (queue && av_len(queue) >= 0) flush_queue(aTHX_ self_sv, self, blocking);
+        if (queue && av_len(queue) >= 0) flush_queue(aTHX_ self, blocking);
 
         SP = PL_stack_base + ax - 1;
         XPUSHs(sv_2mortal(newSViv(1)));
@@ -941,7 +949,7 @@ flush(self_sv, ...)
     PPCODE:
     {
         HV *self = self_hash(aTHX_ self_sv);
-        flush_queue(aTHX_ self_sv, self, write_blocking(aTHX_ self, param_sv(aTHX_ &ST(0), items, "blocking")));
+        flush_queue(aTHX_ self, write_blocking(aTHX_ self, param_sv(aTHX_ &ST(0), items, "blocking")));
         XSRETURN_EMPTY;
     }
 
@@ -961,17 +969,17 @@ read_message(self_sv, ...)
         /* The pure-Perl reader reports errors, and at EOF any leftover bytes
          * and unfinished messages, from the same state. */
         if (param_true(aTHX_ &ST(0), items, "debug") || has_errors(aTHX_ self))
-            XSRETURN(delegate(aTHX_ &ST(0), items, "_pp_read_message", GIMME_V));
+            XSRETURN(delegate(aTHX_ self, &ST(0), items, "_pp_read_message", GIMME_V));
 
         do {
-            got = take_message_part(aTHX_ self_sv, self, &msg, &flags);
+            got = take_message_part(aTHX_ self, &msg, &flags);
             if (got == PART_PARTIAL && has_errors(aTHX_ self))
-                XSRETURN(delegate(aTHX_ &ST(0), items, "_pp_read_message", GIMME_V));
+                XSRETURN(delegate(aTHX_ self, &ST(0), items, "_pp_read_message", GIMME_V));
         } while (got == PART_PARTIAL);
 
         if (got == PART_NEED_DATA) {
             if (truthy(aTHX_ self, "eof") || has_errors(aTHX_ self))
-                XSRETURN(delegate(aTHX_ &ST(0), items, "_pp_read_message", GIMME_V));
+                XSRETURN(delegate(aTHX_ self, &ST(0), items, "_pp_read_message", GIMME_V));
             XSRETURN_EMPTY;
         }
 
@@ -993,8 +1001,8 @@ get_line_burst_or_data(self_sv, ...)
         if (!fetch(aTHX_ self, "rh")) croak("Not a read handle");
         if (!truthy(aTHX_ self, "mixed_data_mode")) croak("Not in mixed_data_mode");
 
-        if (mixed_step(aTHX_ self_sv, self, param_true(aTHX_ &ST(0), items, "peek_line"), &res))
-            XSRETURN(delegate(aTHX_ &ST(0), items, "_pp_get_line_burst_or_data", GIMME_V));
+        if (mixed_step(aTHX_ self, param_true(aTHX_ &ST(0), items, "peek_line"), &res))
+            XSRETURN(delegate(aTHX_ self, &ST(0), items, "_pp_get_line_burst_or_data", GIMME_V));
 
         SP = PL_stack_base + ax - 1;
         if (res.type) {
