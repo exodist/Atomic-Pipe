@@ -21,6 +21,8 @@
     - The option and method partial_timeout are gone, and constructors reject the option. A message that its writer never finished is still reported when that writer sends another message or the pipe closes.
     - The option and method use_io_select and HAVE_IO_SELECT are gone, and constructors reject the option. The module no longer loads IO::Select, so programs that use it must load it.
     - Without Atomic::Pipe::XS, a read that brings only one line, or finds the pipe empty, takes about 25% less CPU time.
+    - Fix the documented loop for lost messages. On any other error, such as a closed handle, the loop never ended, so update code that you copied from it.
+    - Document that you must call flush(blocking => 1) before you write with a clone in the same thread. A plain flush() can leave parts queued, and that message is lost.
 
 0.037     2026-12-27 17:31:54-08:00 America/Los_Angeles
 

@@ -25,18 +25,16 @@ Atomic::Pipe::XS - Optional XS backend for Atomic::Pipe.
 
 =head1 DESCRIPTION
 
-When this distribution is installed, L<Atomic::Pipe> loads it and uses C
+This distribution makes L<Atomic::Pipe> several times faster at reading and
+writing small messages. When it is installed, Atomic::Pipe loads it and uses C
 versions of its busiest methods: C<write_message()>, C<write_burst()>,
 C<fill_buffer()>, C<read_message()>, and C<get_line_burst_or_data()>. Nothing
-about the API or the bytes on the pipe changes. Reading and writing small
-messages is several times faster.
+about the API or the bytes on the pipe changes.
 
-C<< read_message(debug => 1) >> still uses the pure-Perl code. So does
-output that waits in the queue of a non-blocking writer.
-
-The backend is not used on Windows, or when the C<ATOMIC_PIPE_NO_XS>
-environment variable is true. C<< Atomic::Pipe->BACKEND >> returns C<'XS'> or
-C<'PP'> to say which is in use.
+L<Atomic::Pipe/"XS ENHANCEMENTS"> lists the cases where Atomic::Pipe uses its
+pure-Perl code instead, such as on Windows. C<< read_message(debug => 1) >>
+always uses the pure-Perl code, and so does output that waits in the queue of a
+non-blocking writer.
 
 =head1 SYNOPSIS
 

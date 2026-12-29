@@ -30,7 +30,7 @@
 #define PIPE_BUF 512
 #endif
 
-/* Mixed data mode frames, as in Atomic::Pipe. */
+/* Mixed data mode frames. Keep in step with the constants in Atomic::Pipe. */
 #define FRAME_START   '\x0E'
 #define FRAME_MESSAGE '\x10'
 #define FRAME_BURST   '\x11'
@@ -474,11 +474,11 @@ static SV *assemble(pTHX_ HV *self, header_t *h, SV *buf, STRLEN skip) {
     return SvREFCNT_inc(acc);
 }
 
-/* Take one part off the input buffer, as the pure-Perl read_message() does.
- * The header stays in the buffer until the whole part is there, so nothing is
- * held in state between calls. Sets *msg (new SV) and *flags when a message
- * completes. PART_NEED_DATA at EOF leaves the reporting of leftover bytes and
- * unfinished messages to the pure-Perl reader. */
+/* Take one part off the input buffer. Keep in step with _take_part() in
+ * Atomic::Pipe. The header stays in the buffer until the whole part is there,
+ * so nothing is held in state between calls. Sets *msg (new SV) and *flags
+ * when a message completes. PART_NEED_DATA at EOF leaves the reporting of
+ * leftover bytes and unfinished messages to the pure-Perl reader. */
 static int take_message_part(pTHX_ HV *self, SV **msg, U32 *flags) {
     header_t h;
     SV *buf;
@@ -509,7 +509,8 @@ static int take_message_part(pTHX_ HV *self, SV **msg, U32 *flags) {
 }
 
 /* Turn the bytes of a message sent with SIZE_UTF8_FLAG back into the string
- * the writer had, stored as UTF-8 just as it was sent, as _mark_utf8 does. */
+ * the writer had, stored as UTF-8 just as it was sent. Keep in step with
+ * _mark_utf8() in Atomic::Pipe. */
 static void mark_utf8(pTHX_ SV *sv) {
     (void)sv_utf8_decode(sv);
     sv_utf8_upgrade(sv);
