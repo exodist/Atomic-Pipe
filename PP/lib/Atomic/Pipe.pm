@@ -572,17 +572,12 @@ sub _mark_utf8 {
 
 sub get_line_burst_or_data {
     my $self = shift;
-    my %params = @_;
 
     $self->{+RH} // croak "Not a read handle";
     croak "Not in mixed_data_mode, use read_message() instead" unless $self->{+MIXED_DATA_MODE};
 
     my $buffer = $self->{+MIXED_BUFFER} //= {lines => ''};
-
-    # An empty list tells a blocking caller the pipe is at EOF, so only a
-    # non-blocking read may stop early.
-    my $limit = $self->read_blocking ? 0 : $self->{+MAX_READ};
-    my $read  = 0;
+    my $read   = 0;
 
     while (1) {
         # An error is queued as soon as its frame is taken, so it is next in
@@ -626,12 +621,14 @@ sub get_line_burst_or_data {
         }
 
         if ($self->{+IN_BUFFER_SIZE}) {
-            my $got = $self->_take_frame($buffer);
-            return @$got if ref $got;
-            next if $got;
+            my ($type, $data) = $self->_take_frame($buffer);
+            return ($type, $data) if defined $data;
+            next if $type;
         }
 
-        if ($limit <= 0 || $read < $limit) {
+        # An empty list tells a blocking caller the pipe is at EOF, so only a
+        # non-blocking read may stop early.
+        if ($read < $self->{+MAX_READ} || $self->{+MAX_READ} <= 0 || ($self->{+READ_BLOCKING} // 1)) {
             my $got = $self->fill_buffer;
             $read += $got;
             next if $got;
@@ -642,13 +639,14 @@ sub get_line_burst_or_data {
         next if $self->{+EOF} && ($self->{+IN_BUFFER_SIZE} || length($buffer->{lines}));
         next if $self->{+EOF} && $self->_report_eof;
 
+        my %params = @_;    # only here, because most calls return before this
         return (peek => $buffer->{lines}) if $params{peek_line} && length($buffer->{lines});
         return;
     }
 }
 
 # Take the frame at the front of the input buffer, which starts with
-# FRAME_START. Returns [burst => $data] or [message => $data] for a burst or
+# FRAME_START. Returns (burst => $data) or (message => $data) for a burst or
 # a finished message, 1 for other progress, and 0 when the rest of the frame
 # has not arrived. At EOF it never returns 0: a frame cut short is reported
 # as an error. A FRAME_START that starts no frame, or whose header fails
@@ -671,7 +669,7 @@ sub _take_frame {
         my $size = unpack('x2 n', $self->{+IN_BUFFER});
         if ($have >= BURST_HEAD + $size) {
             my $frame = substr($self->{+IN_BUFFER}, 0, BURST_HEAD + $size, ''), $self->{+IN_BUFFER_SIZE} -= BURST_HEAD + $size;
-            return [burst => substr($frame, BURST_HEAD)];
+            return (burst => substr($frame, BURST_HEAD));
         }
         return 0 unless $self->{+EOF};
         my $bytes = $self->_take_rest;
@@ -689,7 +687,7 @@ sub _take_frame {
         my ($message, $flags) = $self->_assemble(@part);
         return 1 unless defined $message;
         $self->_mark_utf8($message) if $flags & SIZE_UTF8_FLAG;
-        return [message => $message];
+        return (message => $message);
     }
 
     # Not a frame, or the type byte has not arrived yet.
