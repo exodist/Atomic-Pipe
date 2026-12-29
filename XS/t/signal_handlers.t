@@ -25,6 +25,12 @@ package Handled::Pipe {
     sub _assemble { my $self = shift; handle(); return $self->SUPER::_assemble(@_) }
 }
 
+# This class reads with the pure-Perl fill_buffer(), which has statements.
+package Perl::Pipe {
+    use parent -norequire, 'Atomic::Pipe';
+    sub fill_buffer { my $self = shift; return $self->_pp_fill_buffer }
+}
+
 # The writer calls Perl code to get the text of such an object.
 package Handled::Text {
     use overload '""' => sub { $_[0]->(); 'hello' }, '&{}' => sub { ${$_[0]} };
@@ -88,7 +94,7 @@ for my $mixed (0, 1) {
 
         my (@wrong, $finished);
         for (my $statement = 1; !$finished; $statement++) {
-            my ($r, $w) = Atomic::Pipe->pair(mixed_data_mode => $mixed, partial_timeout => 60, read_size => length($big) / 2);
+            my ($r, $w) = Perl::Pipe->pair(mixed_data_mode => $mixed, read_size => length($big) / 2);
             syswrite($w->wh, $bytes);
             $w->close;
 

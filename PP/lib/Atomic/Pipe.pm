@@ -10,7 +10,6 @@ use Fcntl();
 use Carp qw/croak confess/;
 use Config qw/%Config/;
 use List::Util qw/min/;
-use Scalar::Util();
 
 use Errno qw/EINTR EAGAIN EPIPE ENOTSOCK/;
 my (%RETRY_ERRNO, %NONBLOCK_ERRNO);
@@ -82,7 +81,6 @@ use constant LINES          => 'lines';
 use constant SEARCHED       => 'searched';
 use constant INVALID_STATE  => 'invalid_state';
 use constant HIT_EPIPE      => 'hit_epipe';
-use constant PARTIAL_TIMEOUT => 'partial_timeout';
 # Bit 30 of the 32-bit part size in a message header marks a message whose
 # string was stored as UTF-8, so the reader can mark it again. Bit 29 marks
 # every part of a message but the first, so the reader can tell a writer that
@@ -139,97 +137,6 @@ sub max_read {
     return $self->{+MAX_READ};
 }
 
-sub partial_timeout {
-    my $self = shift;
-
-    croak "Not a reader" unless $self->{+RH};
-
-    if (@_) {
-        my ($seconds) = @_;
-        if (defined $seconds) {
-            croak "partial_timeout must be a positive number of seconds"
-                unless Scalar::Util::looks_like_number($seconds) && $seconds > 0;
-            croak "partial_timeout is not supported on Windows" if IS_WIN32;
-        }
-        $self->{+PARTIAL_TIMEOUT} = $seconds;
-        delete $self->{+STATE}->{watch} if $self->{+STATE};    # clocks restart
-    }
-
-    return $self->{+PARTIAL_TIMEOUT};
-}
-
-# Seconds for partial_timeout, from the monotonic clock where the system has
-# one. The first call loads Time::HiRes, picks the clock and replaces _now()
-# with it, so later calls skip the choice and a sub call.
-sub _now {
-    require Time::HiRes;
-    my $mono = eval { Time::HiRes::CLOCK_MONOTONIC() };
-
-    # A clock that does not work returns -1 (GNU/Hurd with glibc before 2.41)
-    my $clock = (defined($mono) && eval { Time::HiRes::clock_gettime($mono) >= 0 })
-        ? sub { Time::HiRes::clock_gettime($mono) }
-        : sub { Time::HiRes::time() };
-
-    no warnings 'redefine';
-    *_now = $clock;
-    return $clock->();
-}
-
-# With partial_timeout, give up on messages whose writer had room to send the
-# rest and did not within the timeout. The clock for a message starts once
-# its writer had room: the reader found the pipe empty ($drained), or read a
-# pipe's worth since the message's last part. Returns how many messages were
-# given up on, and the seconds until the next deadline (undef with none
-# pending).
-sub _check_partials {
-    my ($self, $drained) = @_;
-
-    my $state   = $self->{+STATE};
-    my $buffers = $state && $state->{buffers};
-    unless ($buffers && %$buffers) {
-        delete $state->{watch} if $state;
-        return (0, undef);
-    }
-
-    my $timeout = $self->{+PARTIAL_TIMEOUT};
-    my $read    = $self->{_bytes_read} // 0;
-    my $cycle   = $self->size || DEFAULT_READ_SIZE;
-    my $now     = _now();
-    my $watch   = $state->{watch} //= {};
-
-    delete $watch->{$_} for grep { !exists $buffers->{$_} } keys %$watch;
-
-    my ($expired, $wait) = (0, undef);
-    for my $tag (sort keys %$buffers) {
-        # The writer's next message can have as many parts as this one, but its
-        # list of parts is a new one.
-        my $list = $state->{parts}->{$tag} or next;    # a signal handler has read the rest
-        my $rec  = $watch->{$tag};
-        $rec = $watch->{$tag} = {list => $list, parts => scalar(@$list), read => $read}
-            unless $rec && $rec->{list} == $list && $rec->{parts} == @$list;
-        $rec->{start} //= $now if $drained || $read - $rec->{read} >= $cycle;
-
-        my $left = defined($rec->{start}) ? $rec->{start} + $timeout - $now : $timeout;
-        if ($left <= 0) {
-            # The deadline passed, but the rest of the message may already be
-            # in the pipe. Give up only once the pipe is empty, or after
-            # another pipe's worth has been read.
-            $rec->{due} //= $read;
-            if ($drained || $read - $rec->{due} >= $cycle) {
-                delete $watch->{$tag};
-                $self->_lose_partial($tag, 'timed out waiting for the rest of the message');
-                $expired++;
-                next;
-            }
-            $left = 0;
-        }
-
-        $wait = $left if !defined($wait) || $left < $wait;
-    }
-
-    return ($expired, $wait);
-}
-
 sub fill_buffer {
     my $self = shift;
 
@@ -245,7 +152,6 @@ sub fill_buffer {
 
     my $to_read  = $self->{+READ_SIZE} || DEFAULT_READ_SIZE;
     my $blocking = $self->{+READ_BLOCKING} // 1;
-    my $timeout  = $self->{+PARTIAL_TIMEOUT};
 
     if (IS_WIN32) {
         $to_read = min($self->_win32_pipe_ready(), $to_read) unless $blocking;
@@ -259,29 +165,13 @@ sub fill_buffer {
     while (!IS_WIN32 && defined(my $fd = fileno($rh))) {
         vec(my $fds = '', $fd, 1) = 1;
 
-        my ($expired, $wait) = $timeout ? $self->_check_partials(0) : (0, undef);
-        return 0 if $expired;
+        my $ready = select($fds, undef, undef, $blocking ? undef : 0);
 
-        # Look without waiting first, so an empty pipe is seen as empty even
-        # when other writers keep a blocking wait short.
-        if ($timeout || !$blocking) {
-            my $ready = select(my $set = $fds, undef, undef, 0);
-
-            # A select error is left for the sysread below to report.
-            last if $ready > 0 || ($ready < 0 && !$RETRY_ERRNO{0 + $!});
-
-            # Nothing to read: the pipe is empty, so every writer had room.
-            if ($timeout && !$ready) {
-                ($expired, $wait) = $self->_check_partials(1);
-                return 0 if $expired;
-            }
-            return 0 unless $blocking;
-        }
-
-        # A blocking reader waits no longer than the next deadline. If that or
-        # a signal ended the wait, it waits again.
-        my $ready = select($fds, undef, undef, $wait);
+        # A select error is left for the sysread below to report.
         last if $ready > 0 || ($ready < 0 && !$RETRY_ERRNO{0 + $!});
+
+        # A blocking reader waits again if a signal ended the wait.
+        return 0 unless $blocking;
     }
 
     while (1) {
@@ -295,14 +185,8 @@ sub fill_buffer {
             croak "Could not read from the pipe: $!";
         }
 
-        if ($got) {
-            $self->{_bytes_read} += $got if $self->{+PARTIAL_TIMEOUT};
-            return $got;
-        }
-        else {
-            $self->{+EOF} = 1;
-            return 0;
-        }
+        $self->{+EOF} = 1 unless $got;
+        return $got;
     }
 }
 
@@ -354,7 +238,7 @@ my %MODE_TO_DIR = (
 );
 
 # Options the constructors accept.
-my %PARAMS = map { $_ => 1 } qw/max_read mixed_data_mode partial_timeout read_blocking read_size write_blocking/;
+my %PARAMS = map { $_ => 1 } qw/max_read mixed_data_mode read_blocking read_size write_blocking/;
 
 sub _check_params {
     my ($class, $params) = @_;
@@ -442,7 +326,6 @@ sub _new_from_params {
     my $mixed = delete $params->{mixed_data_mode};
     my $rb    = delete $params->{+READ_BLOCKING};
     my $wb    = delete $params->{+WRITE_BLOCKING};
-    my $pt    = delete $params->{+PARTIAL_TIMEOUT};
 
     my $self = bless({%$params, @handles}, $class);
     $self->{+MAX_READ} //= DEFAULT_MAX_READ;
@@ -452,7 +335,6 @@ sub _new_from_params {
     # both to both. After mixed mode, which makes a reader non-blocking.
     $self->read_blocking($rb)  if defined($rb) && $self->{+RH};
     $self->write_blocking($wb) if defined($wb) && $self->{+WH};
-    $self->partial_timeout($pt) if defined($pt) && $self->{+RH};
 
     return $self;
 }
@@ -817,7 +699,7 @@ sub clone_reader {
 # than changing it.
 sub _clone {
     my $self = shift;
-    my @keys = (READ_SIZE(), MAX_READ(), MIXED_DATA_MODE(), READ_BLOCKING(), WRITE_BLOCKING(), PARTIAL_TIMEOUT());
+    my @keys = (READ_SIZE(), MAX_READ(), MIXED_DATA_MODE(), READ_BLOCKING(), WRITE_BLOCKING());
     return bless({@_, map { exists($self->{$_}) ? ($_ => $self->{$_}) : () } @keys}, ref($self));
 }
 
@@ -1638,13 +1520,10 @@ The reasons:
 
 =item * C<"the pipe closed partway through a burst"> - The pipe reached EOF after a burst's header arrived but before all of its data, in mixed data mode.
 
-=item * C<"timed out waiting for the rest of the message"> - The timeout set with C<partial_timeout()> passed.
-
 =back
 
 If a writer dies while other writers keep the pipe open, the reader notices
-when that writer writes again or when the pipe closes. If
-C<partial_timeout()> is set, the reader also notices once the timeout passes.
+when that writer writes again or when the pipe closes.
 
 =head1 COMPRESSION
 
@@ -1763,8 +1642,6 @@ B<Arguments:>
 =item * max_read => $bytes - Optional: Sets C<max_read()>.
 
 =item * mixed_data_mode => $bool - Optional: Turns on mixed data mode, see L</"MIXED DATA MODE">.
-
-=item * partial_timeout => $seconds - Optional: Sets C<partial_timeout()> on a reader. A writer ignores it.
 
 =item * read_blocking => $bool - Optional: Sets C<read_blocking()> on a reader. A writer ignores it.
 
@@ -2165,39 +2042,6 @@ A call can go over the limit by up to C<read_size()> bytes.
 
 =back
 
-=item $seconds = $r->partial_timeout
-
-=item $r->partial_timeout($seconds)
-
-Returns the timeout, or undef when none is set, which is the default. When
-given a value, it sets the timeout. When given undef, it turns the timeout
-off.
-
-A timeout lets the reader detect an incomplete message earlier than EOF (see
-L</"LOST MESSAGES">). The timeout only applies when the writer has had plenty
-of time and buffer room to send the rest of the message. The clock for a
-message starts once the reader has found the pipe empty, or has read a pipe's
-worth of data, since the message's last part. Once the timeout has passed, the
-reader still reads what is already in the pipe, and reports the message lost
-only when the pipe is empty or another pipe's worth has been read without the
-rest of it. Blocking readers stop waiting when the timeout passes.
-
-B<NOTES:>
-
-=over 4
-
-=item 1.
-
-Timeouts are not available on Windows.
-
-=item 2.
-
-A non-blocking writer leaves parts queued until it next writes or calls
-C<flush()>. If that can take longer than the timeout, the reader reports the
-message as lost, and its remaining parts as lost when they arrive.
-
-=back
-
 =item $bytes = $p->fill_buffer
 
 Reads once from the pipe into the internal buffer and returns the number of
@@ -2205,8 +2049,7 @@ bytes read, or 0 if it read nothing. Use it to drain the pipe, so writers do
 not block, without processing the data yet. Other methods call it as needed,
 so most code never calls it.
 
-On a blocking reader it waits for data. It returns 0 only at EOF, or when the
-timeout set with C<partial_timeout()> passes for a pending message.
+On a blocking reader it waits for data, and returns 0 only at EOF.
 
 =back
 
@@ -2270,8 +2113,7 @@ Returns 1 if this object has only the write handle, and undef otherwise.
 =item $r = $p->clone_reader
 
 Returns a new reader on a copy of the read handle. The clone keeps mixed data
-mode, C<read_size()>, C<max_read()>, C<partial_timeout()>, and the blocking
-setting. The two handles share one O_NONBLOCK flag, so setting the blocking
+mode, C<read_size()>, C<max_read()>, and the blocking setting. The two handles share one O_NONBLOCK flag, so setting the blocking
 mode on one object changes the other's handle too. Each object still keeps its
 own setting, which decides whether it waits for data, so set the mode on both.
 

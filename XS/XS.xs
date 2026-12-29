@@ -16,8 +16,7 @@
 /* Agent Note: every method here works on the same hash keys as the pure-Perl
  * code in Atomic::Pipe, and calls back into it for anything off the hot path:
  * flush, throw_invalid, _assemble for parts that break a message, and the saved
- * _pp_* methods for debug reads, failed reads, partial_timeout, lost messages,
- * and writes while earlier output waits. ABI_VERSION in Atomic::Pipe::XS covers
+ * _pp_* methods for debug reads, failed reads, lost messages, and writes while earlier output waits. ABI_VERSION in Atomic::Pipe::XS covers
  * that contract. */
 
 #define PSIZE          16
@@ -308,15 +307,15 @@ static SV *in_buffer(pTHX_ HV *self) {
 }
 
 /* One read into the input buffer, as the pure-Perl fill_buffer() does it.
- * Returns the number of bytes, or -1 if that code has to report an error or
- * watch a partial_timeout. poll() does the waiting, because other handles can
- * share the blocking mode of this one. */
+ * Returns the number of bytes, or -1 if that code has to report an error.
+ * poll() does the waiting, because other handles can share the blocking mode of
+ * this one. */
 static IV read_pipe(pTHX_ HV *self) {
     SV *blocking = fetch(aTHX_ self, "read_blocking");
     int timeout  = !blocking || SvTRUE(blocking) ? -1 : 0;
     IV size      = fetch_iv(aTHX_ self, "read_size");
 
-    if (size < 0 || truthy(aTHX_ self, "partial_timeout") || fetch(aTHX_ self, "invalid_state")) return -1;
+    if (size < 0 || fetch(aTHX_ self, "invalid_state")) return -1;
     if (!size) size = 65536;    /* the default of read_size() */
 
     for (;;) {

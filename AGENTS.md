@@ -91,8 +91,8 @@ cd PP && ATOMIC_PIPE_NO_XS=1 ~/projects/Agents/bin/agent-test-lock -- prove --ti
 a broken build cannot pass by quietly testing the pure-Perl code.
 Set `ATOMIC_PIPE_NO_XS=1` to force the pure-Perl code with XS on `@INC`.
 
-The suite takes about 5 seconds at `-j16`. `t/partial_timeout.t` is the
-slowest file, at about 4 seconds.
+The suite takes about 5 seconds at `-j16`. `t/signal_writes.t` is the
+slowest file, at about 3 seconds.
 
 ---
 
@@ -158,8 +158,8 @@ step 2 when PP has moved on since the pin was last set.
   pure-Perl code and calls back into it for anything off the hot path
   (`flush()`, `throw_invalid()`, `_get_tid()`, `_assemble()` for parts that
   break a message, and the saved `_pp_*` methods for debug reads, for failed
-  reads, for `partial_timeout()`, for reporting lost messages, and for writes
-  while earlier output waits). Changing any of those names or fields means
+  reads, for reporting lost messages, and for writes while earlier output
+  waits). Changing any of those names or fields means
   bumping `$Atomic::Pipe::XS::ABI_VERSION` and the number Atomic::Pipe checks
   for, together.
 - Tests that hook pure-Perl internals (`_write_burst()` and the like) do not

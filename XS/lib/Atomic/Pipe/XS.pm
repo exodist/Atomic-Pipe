@@ -31,9 +31,8 @@ C<fill_buffer()>, C<read_message()>, and C<get_line_burst_or_data()>. Nothing
 about the API or the bytes on the pipe changes. Reading and writing small
 messages is several times faster.
 
-C<< read_message(debug => 1) >> still uses the pure-Perl code. So do
-C<fill_buffer()> with a C<partial_timeout()>, and output that waits in the
-queue of a non-blocking writer.
+C<< read_message(debug => 1) >> still uses the pure-Perl code. So does
+output that waits in the queue of a non-blocking writer.
 
 The backend is not used on Windows, or when the C<ATOMIC_PIPE_NO_XS>
 environment variable is true. C<< Atomic::Pipe->BACKEND >> returns C<'XS'> or

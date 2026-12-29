@@ -46,4 +46,25 @@ ok(!$msg, "No message (did not block)");
 sync_signal($sync->{to_worker_w});
 cleanup();
 
+subtest 'a handled signal does not end a blocking read' => sub {
+    my ($r, $w) = Atomic::Pipe->pair;
+    my $pid = fork // die "fork: $!";
+    unless ($pid) { sleep 1; $w->write_message("after the signal"); exit 0 }
+
+    my $hits = 0;
+    local $SIG{USR1} = sub { $hits++ };
+    my $kid = fork // die "fork: $!";
+    unless ($kid) { select(undef, undef, undef, 0.3); kill USR1 => getppid(); exit 0 }
+
+    local $SIG{ALRM} = sub { die "DEADLINE\n" };
+    alarm 10;
+    my $msg = eval { $r->read_message };
+    my $err = $@;
+    alarm 0;
+    waitpid($_, 0) for $pid, $kid;
+    is($err,  '',                 "no exception");
+    is($hits, 1,                  "the signal was handled");
+    is($msg,  "after the signal", "the read kept waiting for the message");
+};
+
 done_testing;
