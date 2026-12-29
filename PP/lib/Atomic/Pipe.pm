@@ -1461,13 +1461,23 @@ on Hurd than on other systems.
 
 =head1 XS ENHANCEMENTS
 
-If you need more speed, install L<Atomic::Pipe::XS>. When it is installed,
-Atomic::Pipe uses it automatically, with the same API and the same bytes on
-the pipe. Windows always uses the pure-Perl code. Other platforms use it when
-the installed Atomic::Pipe::XS is older than 0.002, or when the
-C<ATOMIC_PIPE_NO_XS> environment variable is true.
-C<< Atomic::Pipe->BACKEND >> returns C<'XS'> or C<'PP'> to say which one is in
-use.
+If you need more speed, install L<Atomic::Pipe::XS>. Atomic::Pipe then uses it
+automatically, with the same API and the same bytes on the pipe.
+C<< Atomic::Pipe->BACKEND >> returns C<'XS'> if it is in use, and C<'PP'> if
+not.
+
+In these cases Atomic::Pipe uses its pure-Perl code instead, without a
+warning:
+
+=over 4
+
+=item * The platform is Windows.
+
+=item * The C<ATOMIC_PIPE_NO_XS> environment variable was true when Atomic::Pipe was loaded.
+
+=item * Atomic::Pipe::XS fails to load, or its version does not fit this version of Atomic::Pipe. To fix that, install the latest version of both.
+
+=back
 
 These numbers come from one writer process and one reader on Linux, perl
 5.44, with a 64 KB pipe. Each number is the median of three runs.
@@ -1695,16 +1705,18 @@ When a signal handler returns, the interrupted read or write goes on.
 
 =head1 COMPRESSION
 
-Atomic::Pipe does not compress data. The constructors croak if given the zstd
-options of versions before 0.034. To shrink large payloads, compress them
+Atomic::Pipe does not compress data. To shrink large payloads, compress them
 yourself and send the result with C<write_message()>:
 
 =for highlighter language=perl
 
     use Compress::Zstd qw/compress decompress/;
 
+    # In the writer
     $w->write_message(compress($data));
-    my $data = decompress($r->read_message);
+
+    # In the reader
+    my $copy = decompress($r->read_message);
 
 On a local pipe compression does not make a stream faster. It helps only when
 writers must not wait for a slow reader, because compressed messages take less
@@ -1712,8 +1724,7 @@ room in the pipe buffer.
 
 =head1 WIRE FORMAT
 
-The format may change between versions, so both ends must run the same
-version.
+The format can change in any release.
 
 A message is split into parts. Each part goes out in one write(2) of at most
 C<PIPE_BUF> bytes, so it arrives whole. A part is a 16-byte header and then
@@ -1772,29 +1783,8 @@ POSIX does not report it.
 
 =item $name = Atomic::Pipe->BACKEND
 
-Returns C<'XS'> when the L<Atomic::Pipe::XS> backend is in use, and C<'PP'>
-otherwise.
-
-L</"XS ENHANCEMENTS"> says when the XS backend is used. Set
-C<ATOMIC_PIPE_NO_XS> before loading Atomic::Pipe, because the backend is
-chosen at load time.
-
-B<NOTES:>
-
-=over 4
-
-=item 1.
-
-The XS backend replaces C<write_message()>, C<write_burst()>, C<flush()>,
-C<read_message()>, and C<get_line_burst_or_data()>.
-
-=item 2.
-
-While XS is in use, overriding private helpers such as C<_write_burst()> or
-C<_extract_message()> in a subclass has no effect, except on
-C<< read_message(debug => 1) >>.
-
-=back
+Returns C<'XS'> if L<Atomic::Pipe::XS> is in use, and C<'PP'> if not.
+L</"XS ENHANCEMENTS"> lists the cases where the pure-Perl code is used.
 
 =item $bool = Atomic::Pipe->HAVE_IO_SELECT
 
