@@ -56,8 +56,7 @@ subtest 'close(discard => 1) drops pending output' => sub {
 };
 
 subtest 'a signal handler ends a close() that waits' => sub {
-    skip_all "Needs alarm()"                      if $^O eq 'MSWin32';
-    skip_all "Atomic::Pipe::XS 0.005 has the fix" if Atomic::Pipe->BACKEND eq 'XS' && $Atomic::Pipe::XS::VERSION < 0.005;
+    skip_all "Needs alarm()" if $^O eq 'MSWin32';
 
     my ($r, $w) = Atomic::Pipe->pair;
     $w->write_blocking(0);

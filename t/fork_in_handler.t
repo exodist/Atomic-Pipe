@@ -17,7 +17,6 @@ BEGIN {
 use Atomic::Pipe;
 
 skip_all "Needs a real fork() and alarm()" unless CAN_REALLY_FORK && $^O ne 'MSWin32';
-skip_all "Atomic::Pipe::XS 0.005 has the fix" if Atomic::Pipe->BACKEND eq 'XS' && $Atomic::Pipe::XS::VERSION < 0.005;
 
 # A signal handler forks while a write waits for room in the pipe. The parent
 # sends its message, so the child must not send it too. The child can send a

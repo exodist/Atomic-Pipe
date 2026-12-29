@@ -341,14 +341,14 @@ sub fill_buffer {
 }
 
 sub eof {
-    my $self = shift;
+    my ($self, %params) = @_;
 
     $self->throw_invalid() if $self->{+INVALID_STATE};
 
     # Anything buffered means not EOF, and reading first would make a blocking
     # reader wait for more data while it already has some.
     return 0 if $self->_buffered;
-    return 0 if $self->fill_buffer;
+    return 0 if !$params{no_read} && $self->fill_buffer;
     return $self->{+EOF} ? 1 : 0;
 }
 
@@ -604,9 +604,11 @@ sub get_line_burst_or_data {
             next if $type;
         }
 
+        my %params = @_;    # only here, because most calls return before this
+
         # An empty list tells a blocking caller the pipe is at EOF, so only a
         # non-blocking read may stop early.
-        if ($read < $self->{+MAX_READ} || $self->{+MAX_READ} <= 0 || ($self->{+READ_BLOCKING} // 1)) {
+        if (!$params{no_read} && ($read < $self->{+MAX_READ} || $self->{+MAX_READ} <= 0 || ($self->{+READ_BLOCKING} // 1))) {
             my $got = $self->fill_buffer;
             $read += $got;
             next if $got;
@@ -617,7 +619,6 @@ sub get_line_burst_or_data {
         next if $self->{+EOF} && ($self->{+IN_BUFFER_SIZE} || length($buffer->{lines}));
         next if $self->{+EOF} && $self->_report_eof;
 
-        my %params = @_;    # only here, because most calls return before this
         return (peek => $buffer->{lines}) if $params{peek_line} && length($buffer->{lines});
         return;
     }
@@ -1387,7 +1388,7 @@ sub read_message {
 my $BACKEND = 'PP';
 unless (IS_WIN32 || $ENV{ATOMIC_PIPE_NO_XS}) {
     local ($@, $SIG{__DIE__});
-    if (eval { require Atomic::Pipe::XS; 1 } && ($Atomic::Pipe::XS::ABI_VERSION // 0) == 2) {
+    if (eval { require Atomic::Pipe::XS; 1 } && ($Atomic::Pipe::XS::ABI_VERSION // 0) == 3) {
         no strict 'refs';
         no warnings 'redefine';
         for my $name (qw/write_message write_burst flush read_message get_line_burst_or_data/) {
@@ -1483,7 +1484,7 @@ on Hurd than on other systems.
 If you need more speed, install L<Atomic::Pipe::XS>. When it is installed,
 Atomic::Pipe uses it automatically, with the same API and the same bytes on
 the pipe. Windows always uses the pure-Perl code. Other platforms use it when
-the installed Atomic::Pipe::XS is older than 0.002, or when the
+the installed Atomic::Pipe::XS is older than 0.005, or when the
 C<ATOMIC_PIPE_NO_XS> environment variable is true.
 C<< Atomic::Pipe->BACKEND >> returns C<'XS'> or C<'PP'> to say which one is in
 use.
@@ -2093,6 +2094,8 @@ B<Arguments:>
 
 =item $bool = $r->eof()
 
+=item $bool = $r->eof(no_read => 1)
+
 Returns 1 once every writer has closed and the buffers hold nothing left to
 read, and 0 otherwise. Data left to read includes bytes not yet processed and
 whole messages or bursts that C<read_message()> or C<get_line_burst_or_data()>
@@ -2103,6 +2106,9 @@ more data, and a blocking reader waits until data arrives or every writer
 closes. A lost message that has not been reported counts as data, so
 C<eof()> returns 0 until it is reported. It throws if the pipe is in an
 invalid state.
+
+With C<< no_read => 1 >>, C<eof()> does not read from the pipe. It returns 1
+only if an earlier read has found that every writer closed.
 
 =item $p->close()
 
@@ -2417,6 +2423,8 @@ keeps its blocking mode.
 
 =item ($type, $data) = $r->get_line_burst_or_data(peek_line => 1)
 
+=item ($type, $data) = $r->get_line_burst_or_data(no_read => 1)
+
 Returns the next printed line, burst, or message from the pipe. The reader is
 non-blocking in mixed data mode, so this returns an empty list when nothing
 whole is ready. If you set the reader back to blocking, it waits instead.
@@ -2440,6 +2448,8 @@ B<Arguments:>
 =over 4
 
 =item * peek_line => $bool - Optional: When nothing whole is ready but part of a line is buffered, return C<'peek'> and that partial line. Later calls return the same line plus anything added since, until the line ends or the pipe reaches EOF.
+
+=item * no_read => $bool - Optional: Return only what is already buffered. The call does not read from the pipe, and a blocking reader does not wait. An event loop can then do all reads with C<fill_buffer()>, which returns how much it read. Call this method after each C<fill_buffer()>, even after one that returned 0, because at EOF it can still return an unfinished line or report a lost message.
 
 =back
 

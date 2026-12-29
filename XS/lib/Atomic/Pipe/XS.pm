@@ -6,7 +6,7 @@ our $VERSION = '0.005';
 
 # Atomic::Pipe only uses this backend when the numbers match. Bump it when the
 # methods or object fields the two share change.
-our $ABI_VERSION = 2;
+our $ABI_VERSION = 3;
 
 require XSLoader;
 XSLoader::load('Atomic::Pipe::XS', $VERSION);

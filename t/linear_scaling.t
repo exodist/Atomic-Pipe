@@ -67,9 +67,6 @@ my %CASES = (
     },
 );
 
-# Atomic::Pipe::XS 0.005 has the fix
-delete @CASES{qw/mixed_long_line mixed_frame_starts/} if Atomic::Pipe->BACKEND eq 'XS' && $Atomic::Pipe::XS::VERSION < 0.005;
-
 sub time_read {
     my ($case, $bytes) = @_;
     my ($r, $w) = Atomic::Pipe->pair($case->{mixed} ? (mixed_data_mode => 1) : ());

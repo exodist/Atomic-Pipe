@@ -18,6 +18,8 @@
     - If from_fd('<&=', $fd) or from_fd('>&=', $fd) dies because $fd is not a pipe, $fd now stays open.
     - A long line that arrives in many pieces, or that holds many \x0E bytes, is read faster. Before, the reader searched the whole line for a line end again each time.
     - Without Atomic::Pipe::XS, reading lines and bursts in mixed data mode takes about 20% less CPU time, and reading short messages in plain mode 10%.
+    - New: get_line_burst_or_data(no_read => 1) and eof(no_read => 1) only look at what is buffered, for event loops that call fill_buffer() themselves.
+    - Atomic::Pipe::XS 0.004 is no longer used. Install a newer Atomic::Pipe::XS to keep the XS speed.
 
 0.037     2026-12-27 17:31:54-08:00 America/Los_Angeles
 

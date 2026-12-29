@@ -690,7 +690,7 @@ static int take_frame(pTHX_ HV *self, SV *lines, mixed_result_t *res) {
 
 /* One get_line_burst_or_data() step. Returns TRUE when there is an error to
  * report, which the pure-Perl reader does from the same state. */
-static bool mixed_step(pTHX_ HV *self, bool peek_line, mixed_result_t *res) {
+static bool mixed_step(pTHX_ HV *self, bool peek_line, bool no_read, mixed_result_t *res) {
     SV *mb_sv = fetch_lv(aTHX_ self, "mixed_buffer");
     SV *lines;
     IV nread = 0;
@@ -762,7 +762,7 @@ static bool mixed_step(pTHX_ HV *self, bool peek_line, mixed_result_t *res) {
         /* An empty list tells a blocking caller the pipe is at EOF, so only a
          * non-blocking read may stop early. */
         limit = fetch_iv(aTHX_ self, "max_read");
-        if (limit <= 0 || nread < limit || !fetch(aTHX_ self, "read_blocking") || truthy(aTHX_ self, "read_blocking")) {
+        if (!no_read && (limit <= 0 || nread < limit || !fetch(aTHX_ self, "read_blocking") || truthy(aTHX_ self, "read_blocking"))) {
             IV got = fill_buffer(aTHX_ self);
             nread += got;
             if (got) continue;
@@ -978,12 +978,14 @@ get_line_burst_or_data(self_sv, ...)
     PPCODE:
     {
         HV *self = self_hash(aTHX_ self_sv);
+        bool peek_line = param_true(aTHX_ &ST(0), items, "peek_line");
+        bool no_read   = param_true(aTHX_ &ST(0), items, "no_read");
         mixed_result_t res = { NULL, NULL };
 
         if (!fetch(aTHX_ self, "rh")) croak("Not a read handle");
         if (!truthy(aTHX_ self, "mixed_data_mode")) croak("Not in mixed_data_mode, use read_message() instead");
 
-        if (mixed_step(aTHX_ self, param_true(aTHX_ &ST(0), items, "peek_line"), &res))
+        if (mixed_step(aTHX_ self, peek_line, no_read, &res))
             XSRETURN(delegate(aTHX_ self, &ST(0), items, "_pp_get_line_burst_or_data", GIMME_V));
 
         SP = PL_stack_base + ax - 1;
