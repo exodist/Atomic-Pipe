@@ -2,6 +2,7 @@
 
     - Keep the messages in the buffer intact when a signal handler dies during a read. Before, many could be lost or damaged, and in pure Perl the pipe could become unusable.
     - If a signal handler forks during a write, the child no longer sends the message of its parent again, and it can send messages of its own.
+    - If a signal handler writes a message just as another write ends, the message is now sent at once. It stayed in the queue until the next write or close().
 
 0.037     2026-12-27 17:31:54-08:00 America/Los_Angeles
 

@@ -983,27 +983,32 @@ sub flush {
     # thread.
     my $pid = $$;
     $pid = 0 if ($self->{+OUT_OWNER} // "$pid:$tid") ne "$pid:$tid";
-    local $self->{_flushing} = 1;
 
+    # Look at the queue again once the flag is gone, because a handler may have
+    # queued more after the inner loop ended.
     while (@$buffer) {
-        # A frame that went out has already left the queue, see _write_burst().
-        my $wrote = $self->_write_burst($buffer, $pid);
-        next if $wrote;
+        local $self->{_flushing} = 1;
 
-        # _write_burst() sends nothing that another process or thread queued,
-        # for example the parent of a child that a signal handler forked. This
-        # drops it.
-        $self->_out_queue($tid);
+        while (@$buffer) {
+            # A frame that went out has already left the queue, see _write_burst().
+            my $wrote = $self->_write_burst($buffer, $pid);
+            next if $wrote;
 
-        next if defined $wrote;    # a signal interrupted the write
-        return unless $blocking;
+            # _write_burst() sends nothing that another process or thread
+            # queued, for example the parent of a child that a signal handler
+            # forked. This drops it.
+            $self->_out_queue($tid);
 
-        # The pipe is full, and this writer is set to block but its handle is
-        # non-blocking (always the case on Hurd, where every part goes out
-        # with a non-blocking send()), so wait for the reader to make room
-        # instead of spinning.
-        require Time::HiRes;
-        Time::HiRes::sleep(0.001);
+            next if defined $wrote;    # a signal interrupted the write
+            return unless $blocking;
+
+            # The pipe is full, and this writer is set to block but its handle
+            # is non-blocking (always the case on Hurd, where every part goes
+            # out with a non-blocking send()), so wait for the reader to make
+            # room instead of spinning.
+            require Time::HiRes;
+            Time::HiRes::sleep(0.001);
+        }
     }
 
     return;
