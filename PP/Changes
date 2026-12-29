@@ -1,5 +1,7 @@
 {{$NEXT}}
 
+    - Keep the messages in the buffer intact when a signal handler dies during a read. Before, many could be lost or damaged, and in pure Perl the pipe could become unusable.
+
 0.037     2026-12-27 17:31:54-08:00 America/Los_Angeles
 
     - Fix t/max_read.t hanging on Windows (#5).

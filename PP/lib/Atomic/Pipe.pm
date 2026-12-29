@@ -323,8 +323,11 @@ sub fill_buffer {
     return 0 unless $to_read;
 
     while (1) {
-        my $rbuff = '';
-        my $got = sysread($rh, $rbuff, $to_read);
+        # A signal handler can die between two statements or at a logical
+        # operator. So one statement without such an operator does a read and
+        # everything it changes, here and where data leaves the buffer.
+        no warnings 'uninitialized';    # sysread returns undef on an error
+        $self->{+IN_BUFFER_SIZE} += my $got = sysread($rh, $self->{+IN_BUFFER}, $to_read, $self->{+IN_BUFFER_SIZE});
         unless(defined $got) {
             return 0 if $NONBLOCK_ERRNO{0 + $!};    # Non-blocking, nothing to read
             next if $RETRY_ERRNO{0 + $!};           # A signal interrupted the read
@@ -332,8 +335,6 @@ sub fill_buffer {
         }
 
         if ($got) {
-            $self->{+IN_BUFFER} .= $rbuff;
-            $self->{+IN_BUFFER_SIZE} += $got;
             $self->{_bytes_read} += $got if $self->{+PARTIAL_TIMEOUT};
             return $got;
         }
@@ -571,10 +572,7 @@ sub get_line_burst_or_data {
         if ($self->{+IN_BUFFER_SIZE}) {
             my $at = index($self->{+IN_BUFFER}, FRAME_START);
             $at = $self->{+IN_BUFFER_SIZE} if $at < 0;
-            if ($at) {
-                $buffer->{lines} .= substr($self->{+IN_BUFFER}, 0, $at, '');
-                $self->{+IN_BUFFER_SIZE} -= $at;
-            }
+            $buffer->{lines} .= substr($self->{+IN_BUFFER}, 0, $at, ''), $self->{+IN_BUFFER_SIZE} -= $at if $at;
         }
 
         if (length($buffer->{lines})) {
@@ -643,9 +641,8 @@ sub _take_frame {
     if ($type eq FRAME_BURST) {
         my $size = unpack('x2 n', $self->{+IN_BUFFER});
         if ($have >= BURST_HEAD + $size) {
-            substr($self->{+IN_BUFFER}, 0, BURST_HEAD, '');
-            $self->{+IN_BUFFER_SIZE} -= BURST_HEAD + $size;
-            return [burst => substr($self->{+IN_BUFFER}, 0, $size, '')];
+            my $frame = substr($self->{+IN_BUFFER}, 0, BURST_HEAD + $size, ''), $self->{+IN_BUFFER_SIZE} -= BURST_HEAD + $size;
+            return [burst => substr($frame, BURST_HEAD)];
         }
         return 0 unless $self->{+EOF};
         my $bytes = $self->_take_rest;
@@ -668,8 +665,7 @@ sub _take_frame {
 
     # Not a frame, or the type byte has not arrived yet.
     return 0 unless length($type) || $self->{+EOF};
-    $buffer->{lines} .= substr($self->{+IN_BUFFER}, 0, 1, '');
-    $self->{+IN_BUFFER_SIZE}--;
+    $buffer->{lines} .= substr($self->{+IN_BUFFER}, 0, 1, ''), $self->{+IN_BUFFER_SIZE}--;
     return 1;
 }
 
@@ -1155,9 +1151,8 @@ sub _take_part {
     my $total = $skip + $size;
     return if $have < $total;
 
-    substr($self->{+IN_BUFFER}, 0, $skip, '');
-    my $data = substr($self->{+IN_BUFFER}, 0, $size, '');
-    $self->{+IN_BUFFER_SIZE} = $have - $total;
+    my $data = substr($self->{+IN_BUFFER}, $skip, $size);
+    substr($self->{+IN_BUFFER}, 0, $total, ''), $self->{+IN_BUFFER_SIZE} = $have - $total;
 
     return ($pid, $tid, $id, $flags, $data);
 }
@@ -1190,11 +1185,15 @@ sub _assemble {
     elsif ($pending) {
         $self->_lose_partial($tag, 'the writer started another message before finishing this one');
     }
+    elsif ($state->{orphans}) {
+        # A signal handler that died just after a mark was set left it behind.
+        # This message has its first part, so the mark does not apply to it.
+        delete $state->{orphans}->{$tag};
+    }
 
-    push @{$state->{parts}->{$tag} //= []} => $id;
     # Append in place. Rebuilding the string per part is quadratic in message
-    # size.
-    $state->{buffers}->{$tag} .= $data;
+    # size. For the single statement, see fill_buffer().
+    push(@{$state->{parts}->{$tag}} => $id), $state->{buffers}->{$tag} .= $data;
     return unless $id == 0;
 
     if ($state->{orphans} && $state->{orphans}->{$tag}) {
@@ -1202,8 +1201,7 @@ sub _assemble {
         return;
     }
 
-    my $parts = delete $state->{parts}->{$tag};
-    return (delete($state->{buffers}->{$tag}), $flags, $parts);
+    return (delete($state->{buffers}->{$tag}), $flags, delete($state->{parts}->{$tag}));
 }
 
 # Queue an error for get_line_burst_or_data() to return or read_message() to
@@ -1225,10 +1223,12 @@ sub _queue_error {
 sub _lose_partial {
     my ($self, $tag, $reason) = @_;
 
-    my $state  = $self->{+STATE};
-    my $parts  = delete $state->{parts}->{$tag};
-    my $data   = delete $state->{buffers}->{$tag};
-    my $orphan = $state->{orphans} && delete $state->{orphans}->{$tag};
+    my $state = $self->{+STATE};
+    my ($parts, $data, $orphan) = (
+        delete $state->{parts}->{$tag},
+        delete $state->{buffers}->{$tag},
+        delete $state->{orphans}->{$tag},
+    );
     my ($pid, $tid) = split /:/, $tag;
 
     $self->_queue_error(
@@ -1243,10 +1243,8 @@ sub _lose_partial {
 
 # Remove and return everything in the input buffer.
 sub _take_rest {
-    my $self  = shift;
-    my $bytes = substr($self->{+IN_BUFFER}, 0, $self->{+IN_BUFFER_SIZE}, '');
-    $self->{+IN_BUFFER_SIZE} = 0;
-    return $bytes;
+    my $self = shift;
+    return (substr($self->{+IN_BUFFER}, 0, $self->{+IN_BUFFER_SIZE}, ''), $self->{+IN_BUFFER_SIZE} = 0)[0];
 }
 
 # At EOF the rest of the buffer is a message part that was cut short. $lead
@@ -1292,9 +1290,7 @@ sub _next_error {
     my $state  = $self->{+STATE} or return;
     my $errors = $state->{errors} or return;
 
-    my $info = shift @$errors;
-    delete $state->{errors} unless @$errors;
-    return $info;
+    return @$errors > 1 ? shift(@$errors) : delete($state->{errors})->[0];
 }
 
 sub _error_string {
