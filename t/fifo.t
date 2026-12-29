@@ -8,6 +8,7 @@ use Fcntl;
 use POSIX qw/mkfifo/;
 use File::Temp qw/tempdir/;
 use File::Spec;
+use Time::HiRes qw/alarm/;
 
 BEGIN {
     my $path = __FILE__;
@@ -58,5 +59,28 @@ for my $use_select (io_select_modes()) {
         );
     };
 }
+
+subtest 'a signal handler runs while write_fifo() waits for a reader' => sub {
+    my $r;
+    local $SIG{ALRM} = sub { $r //= Atomic::Pipe->read_fifo($fifo) };
+    alarm 0.2, 0.2;    # a signal that comes just before the open() does not interrupt it
+    my $w = Atomic::Pipe->write_fifo($fifo);
+    alarm 0;
+    $w->write_message('hello');
+    is($r->read_message, 'hello', 'write_fifo() goes on after the handler');
+};
+
+# A list of paths as an object. Each use as a string takes the next path, and
+# the last one stays.
+package Changing::Path {
+    use overload '""' => sub { my ($self) = @_; return @$self > 1 ? shift @$self : $self->[0] };
+}
+
+subtest 'the FIFO is removed just before write_fifo() opens it' => sub {
+    my $missing = File::Spec->catfile($tempdir, 'missing');
+    my $path    = bless [$fifo, $missing], 'Changing::Path';
+    like(dies { Atomic::Pipe->write_fifo($path) }, qr/^Could not open fifo \(\Q$missing\E\) for writing: /, 'write_fifo() dies');
+    ok(!-e $missing, 'it does not create a regular file');
+};
 
 done_testing;

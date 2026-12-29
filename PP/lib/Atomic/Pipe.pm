@@ -440,7 +440,13 @@ sub write_fifo {
     $class->_check_params(\%params);
     croak "File '$fifo' is not a pipe (-p check)" unless -p $fifo;
 
-    open(my $fh, '>', $fifo) or die "Could not open fifo ($fifo) for writing: $!";
+    # This waits for a reader, and a signal can interrupt it. Without O_CREAT,
+    # a FIFO that was removed after the check above is an error, and no regular
+    # file takes its place.
+    my $fh;
+    until (sysopen($fh, $fifo, Fcntl::O_WRONLY())) {
+        croak "Could not open fifo ($fifo) for writing: $!" unless $RETRY_ERRNO{0 + $!};
+    }
     binmode($fh);
 
     return $class->_new_from_params(\%params, WH() => $fh);
