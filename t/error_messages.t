@@ -27,4 +27,16 @@ if (defined &Fcntl::F_GETPIPE_SZ) {
     names_this_line(sub { $w->resize(4096) }, 'The pipe is closed', 'resize() after close()');
 }
 
+# Atomic::Pipe::XS 0.004 has other texts
+unless (Atomic::Pipe->BACKEND eq 'XS' && $Atomic::Pipe::XS::VERSION < 0.005) {
+    my $closed = 'Cannot call write on a pipe reader or a closed pipe';
+    names_this_line(sub { $w->write_message('x') }, $closed, 'write_message() after close()');
+    names_this_line(sub { $w->write_burst('x') },   $closed, 'write_burst() after close()');
+
+    my $mixed = Atomic::Pipe->new(mixed_data_mode => 1);
+    my $other = 'read_message cannot be used in mixed_data_mode, use get_line_burst_or_data() instead';
+    names_this_line(sub { $mixed->read_message },       $other,                                               'read_message() in mixed data mode');
+    names_this_line(sub { $r->get_line_burst_or_data }, 'Not in mixed_data_mode, use read_message() instead', 'get_line_burst_or_data() without it');
+}
+
 done_testing;

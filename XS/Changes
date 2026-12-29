@@ -7,6 +7,7 @@
     - If a SIGPIPE handler dies because the reader is gone, an eval around the write now catches the error. Before, the handler only ran after that eval.
     - After a write died because the pipe is in an invalid state, later writes die with the same error. Before, they went on.
     - write_message() and write_burst() ignore extra arguments, and write_burst() without data dies with its own error text. Both died with a "Usage:" line.
+    - Writing after close() dies with a text that says that the pipe is closed, and the errors about mixed data mode name the method to use instead.
 
 0.004     2026-12-27 10:53:30-08:00 America/Los_Angeles
 

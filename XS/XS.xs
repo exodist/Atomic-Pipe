@@ -206,7 +206,7 @@ static int write_fd(pTHX_ HV *self) {
     IO *io;
     PerlIO *fh;
 
-    if (!wh) croak("Cannot call write on a pipe reader");
+    if (!wh) croak("Cannot call write on a pipe reader or a closed pipe");
 
     io = sv_2io(wh);
     fh = IoIFP(io);
@@ -982,7 +982,8 @@ read_message(self_sv, ...)
         int got;
 
         /* Frames would be parsed as plain message headers. */
-        if (truthy(aTHX_ self, "mixed_data_mode")) croak("read_message cannot be used in mixed_data_mode");
+        if (truthy(aTHX_ self, "mixed_data_mode"))
+            croak("read_message cannot be used in mixed_data_mode, use get_line_burst_or_data() instead");
 
         /* The pure-Perl reader reports errors, and at EOF any leftover bytes
          * and unfinished messages, from the same state. */
@@ -1017,7 +1018,7 @@ get_line_burst_or_data(self_sv, ...)
         mixed_result_t res = { NULL, NULL };
 
         if (!fetch(aTHX_ self, "rh")) croak("Not a read handle");
-        if (!truthy(aTHX_ self, "mixed_data_mode")) croak("Not in mixed_data_mode");
+        if (!truthy(aTHX_ self, "mixed_data_mode")) croak("Not in mixed_data_mode, use read_message() instead");
 
         if (mixed_step(aTHX_ self, param_true(aTHX_ &ST(0), items, "peek_line"), &res))
             XSRETURN(delegate(aTHX_ self, &ST(0), items, "_pp_get_line_burst_or_data", GIMME_V));

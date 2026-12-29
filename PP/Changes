@@ -11,6 +11,7 @@
     - close() no longer clears $@.
     - Loading the module no longer calls the __DIE__ hook of the program when Atomic::Pipe::XS is not installed.
     - More errors name the line of the program and not a line of the module, such as those for reading from a writer or cloning the wrong end.
+    - Writing after close() dies with a text that says that the pipe is closed, and the errors about mixed data mode name the method to use instead.
 
 0.037     2026-12-27 17:31:54-08:00 America/Los_Angeles
 

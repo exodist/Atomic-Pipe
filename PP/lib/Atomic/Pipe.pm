@@ -571,7 +571,7 @@ sub get_line_burst_or_data {
     my %params = @_;
 
     $self->{+RH} // croak "Not a read handle";
-    croak "Not in mixed_data_mode" unless $self->{+MIXED_DATA_MODE};
+    croak "Not in mixed_data_mode, use read_message() instead" unless $self->{+MIXED_DATA_MODE};
 
     my $buffer = $self->{+MIXED_BUFFER} //= {lines => ''};
 
@@ -1044,7 +1044,7 @@ sub _write_burst {
     my $data = $queue->[0];
     my $size = length($data);
 
-    my $wh = $self->{+WH} or croak "Cannot call write on a pipe reader";
+    my $wh = $self->{+WH} or croak "Cannot call write on a pipe reader or a closed pipe";
 
     croak "Disconnected pipe" if $self->{+HIT_EPIPE};
 
@@ -1096,7 +1096,7 @@ sub _write_burst {
 # output behind.
 sub _check_writable {
     my $self = shift;
-    my $wh = $self->{+WH} or croak "Cannot call write on a pipe reader";
+    my $wh = $self->{+WH} or croak "Cannot call write on a pipe reader or a closed pipe";
     croak "Cannot call write on a closed pipe" unless defined fileno($wh);
     return unless $self->{+HIT_EPIPE};
     $self->throw_invalid() if $self->{+INVALID_STATE};
@@ -1366,7 +1366,7 @@ sub read_message {
     my %params = @_;
 
     # Frames would be parsed as plain message headers.
-    croak "read_message cannot be used in mixed_data_mode" if $self->{+MIXED_DATA_MODE};
+    croak "read_message cannot be used in mixed_data_mode, use get_line_burst_or_data() instead" if $self->{+MIXED_DATA_MODE};
 
     my ($id, $out, $flags) = $self->_extract_message(%params);
 
