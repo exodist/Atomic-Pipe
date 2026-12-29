@@ -1677,6 +1677,22 @@ message at once. It reports the message when the pipe closes, or when the same
 process and thread sends another message. To get the report sooner, set
 C<partial_timeout()>.
 
+=head1 SIGNAL HANDLERS
+
+When a signal handler returns, the interrupted read or write goes on.
+
+=over 4
+
+=item * A handler can write through the same object as the main program, and every message arrives whole. Do not write through a second object for the same pipe, such as a clone, because messages can be lost.
+
+=item * Do not read through one object in both a handler and the main program, because messages can be lost or damaged. Set a flag in the handler instead, and read in the main program.
+
+=item * Do not use C<die> in a handler to stop a read, for example with C<alarm()>, because messages can be lost. Make the reader non-blocking instead, and wait with C<can_read()> from L<IO::Select> (see C<rh()>). C<can_read()> returns when a signal arrives, and you can give it a timeout.
+
+=item * Do not use C<die> in a handler to stop a write. The message can be lost, or a later write or C<flush()> can still send it, and you cannot tell which. If you then write it again, the reader can get it twice. Make the writer non-blocking instead (see C<blocking()>), so that a write does not wait.
+
+=back
+
 =head1 COMPRESSION
 
 Atomic::Pipe does not compress data. The constructors croak if given the zstd
