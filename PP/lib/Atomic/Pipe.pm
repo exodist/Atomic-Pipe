@@ -920,16 +920,21 @@ sub _flush_before_close {
 }
 
 sub close {
-    my $self = shift;
+    my $self   = shift;
+    my %params = @_;
 
-    # Close both handles even if the final flush croaks, then rethrow.
+    # Empty the array itself, because a write may still use it if a signal
+    # handler calls this.
+    @{$self->{+OUT_BUFFER}} = () if $params{discard} && $self->{+OUT_BUFFER};
+
+    # Close both handles even if the final flush croaks, then rethrow. A signal
+    # handler may already have closed them.
     my $err;
     if ($self->{+WH}) {
         local $@;    # keep the caller's error
         eval { $self->_flush_before_close; 1 } or $err = $@;
-        close(delete $self->{+WH});
     }
-    close(delete $self->{+RH}) if $self->{+RH};
+    close($_) for grep { $_ } delete @$self{+WH, +RH};
     die $err if defined $err;
     return;
 }
@@ -1043,8 +1048,7 @@ sub _write_burst {
     my ($queue, $pid) = @_;
     my $data = $queue->[0];
     my $size = length($data);
-
-    my $wh = $self->{+WH} or croak "Cannot call write on a pipe reader or a closed pipe";
+    my $wh   = $self->{+WH} || $NOT_OPEN;    # a signal handler may have closed the pipe
 
     croak "Disconnected pipe" if $self->{+HIT_EPIPE};
 
@@ -1058,7 +1062,7 @@ sub _write_burst {
     #
     # Only $pid may send the frame. The same statement checks that, because a
     # handler can fork. In the child it writes to $NOT_OPEN, which fails.
-    no warnings qw/uninitialized unopened/;
+    no warnings qw/uninitialized unopened closed/;
     my $wrote;
     if (IS_HURD) {
         # A named FIFO is not a socket, so it gets a plain write.
@@ -1082,7 +1086,9 @@ sub _write_burst {
         return undef if $NONBLOCK_ERRNO{0 + $!} || (IS_WIN32 && $! == 28);    # Non-blocking, pipe full
         return 0 if $RETRY_ERRNO{0 + $!};
         return undef if $$ != $pid;
+        return 0 unless @$queue;    # a signal handler has called close(discard => 1)
         $error = "syswrite failed: $!" unless $! == EPIPE || (IS_WIN32 && $! == 22);
+        croak "Cannot call write on a pipe reader or a closed pipe" if $error && !$self->{+WH};
     }
 
     # No later write or flush() may send anything.
@@ -2140,10 +2146,26 @@ invalid state.
 
 =item $p->close()
 
+=item $p->close(discard => 1)
+
 Closes this end of the pipe, or both ends if the object has not been split.
 Before closing the write handle, it sends any output queued by non-blocking
 writes and blocks until that is sent. It skips that step if the pipe already
 hit C<EPIPE> or is in an invalid state.
+
+If a signal handler dies during a write, the unsent parts of that message stay
+queued. Use C<discard> if you do not want to wait until the reader makes room
+for them. A signal handler can also call C<< close(discard => 1) >> to end a
+write or a C<close()> that waits. The write then returns as if it had sent the
+whole message.
+
+B<Arguments:>
+
+=over 4
+
+=item * discard => $bool - Optional: If true, drop queued output instead of sending it. If the reader already has some parts of a dropped message, it reports that message as lost (see L</"LOST MESSAGES">).
+
+=back
 
 =item $undef_or_bytes = $p->fits_in_burst($data)
 

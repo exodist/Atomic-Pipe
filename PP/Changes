@@ -13,6 +13,8 @@
     - More errors name the line of the program and not a line of the module, such as those for reading from a writer or cloning the wrong end.
     - Writing after close() dies with a text that says that the pipe is closed, and the errors about mixed data mode name the method to use instead.
     - Any version of List::Util works now. Version 1.44 was required without need, so perl 5.14 to 5.24 needed a C compiler to install the module.
+    - New: close(discard => 1) drops queued output instead of waiting until the reader makes room for it.
+    - close() no longer dies with an internal perl error if a signal handler closes the pipe while close() is sending queued output.
 
 0.037     2026-12-27 17:31:54-08:00 America/Los_Angeles
 
