@@ -100,4 +100,40 @@ for my $case ('writes and returns', 'returns') {
     is(\@wrong, [], "the child $case, between any two statements: each message arrived once");
 }
 
+# The pipe is full, so the child cannot send its message yet. The message must
+# still be queued after the child has returned into the write of its parent.
+{
+    my (@wrong, $finished);
+    for (my $statement = 1; !$finished; $statement++) {
+        my ($r, $w) = Atomic::Pipe->pair;
+        $w->write_blocking(0);
+        $w->write_message('p' x 2000) until $w->pending_output;
+        pipe(my $written, my $tell) or die "Could not create a pipe: $!";
+
+        my $child;
+        $handler = sub {
+            local $!;    # perl does this for a signal handler
+            $child = fork // die "Could not fork: $!";
+            return sysread($written, my $byte, 1) if $child;    # make no room before the child writes
+            $w->write_message('c' x 2000);
+            syswrite($tell, 'x');
+        };
+        $countdown = $statement;
+        $w->write_message('p' x 2000);
+        if (defined($child) && !$child) {
+            $w->flush(blocking => 1);
+            POSIX::_exit(0);
+        }
+        ($finished, $countdown) = ($countdown, 0);
+
+        while ($w->pending_output) { $r->fill_buffer; $w->flush }
+        $w->close;
+        my $from_child = 0;
+        while (defined(my $msg = $r->read_message)) { $from_child++ if $msg =~ m/c/ }
+        waitpid($child, 0) if $child;
+        push @wrong => $statement if $child && $from_child != 1;
+    }
+    is(\@wrong, [], "the child's message arrived once, no matter before which statement the handler ran");
+}
+
 done_testing;

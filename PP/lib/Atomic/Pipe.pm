@@ -1090,19 +1090,19 @@ sub _check_writable {
 # them itself.
 sub _out_queue {
     my ($self, $tid) = @_;
-    my $owner = "$$:$tid";
-    my $queue = $self->{+OUT_BUFFER} //= [];
 
-    if (($self->{+OUT_OWNER} //= $owner) ne $owner) {
+    # A signal handler can fork at any point here, and the child can queue output
+    # of its own in that handler. So do not keep the process id in a variable.
+    if (($self->{+OUT_OWNER} //= "$$:$tid") ne "$$:$tid") {
         # A child that a signal handler forked can return into the write of its
         # parent, which still uses this array. So empty it and take a new one.
-        @$queue = ();
-        $queue = $self->{+OUT_BUFFER} = [];
+        @{$self->{+OUT_BUFFER}} = ();
+        $self->{+OUT_BUFFER} = [];
         delete $self->{_flushing};
-        $self->{+OUT_OWNER} = $owner;
+        $self->{+OUT_OWNER} = "$$:$tid";
     }
 
-    return $queue;
+    return $self->{+OUT_BUFFER} //= [];
 }
 
 sub write_message {
