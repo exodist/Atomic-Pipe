@@ -1798,9 +1798,8 @@ C<< read_message(debug => 1) >>.
 
 =item $bool = Atomic::Pipe->HAVE_IO_SELECT
 
-Returns 1 if L<IO::Select> is installed, and 0 otherwise. When IO::Select
-is installed, C<fill_buffer()> uses it by default to wait for the pipe to
-become readable, except on Windows.
+Returns 1 if L<IO::Select> is installed, and 0 otherwise. C<partial_timeout()>
+works only with IO::Select.
 
 =item ($r, $w) = Atomic::Pipe->pair
 
@@ -2105,16 +2104,17 @@ B<Arguments:>
 
 =item $bool = $r->eof()
 
-Returns 1 once every writer has closed and the buffers hold nothing left to
-read, and 0 otherwise. Data left to read includes bytes not yet processed and
-whole messages or bursts that C<read_message()> or C<get_line_burst_or_data()>
-can still return.
+Returns 1 once every writer has closed the pipe and you have read everything
+in it, and 0 before that. When a non-blocking read returns nothing, call this
+to find out whether more can arrive.
 
-If anything is buffered, it returns 0 at once. Otherwise it tries to read
-more data, and a blocking reader waits until data arrives or every writer
-closes. A lost message that has not been reported counts as data, so
-C<eof()> returns 0 until it is reported. It throws if the pipe is in an
-invalid state.
+On a blocking reader, C<eof()> waits until data arrives or every writer closes
+the pipe. If the reader already has data that you have not read, C<eof()>
+returns 0 at once.
+
+C<eof()> also returns 0 until every lost message has been reported (see
+L</"LOST MESSAGES">). It throws if the pipe is in an invalid state (see
+C<read_message()>).
 
 =item $p->close()
 
@@ -2165,7 +2165,26 @@ C<encode_utf8()> from L<Encode>, and decode it on the reader.
 
 =item $fh = $p->rh
 
-Returns the read handle, or undef if this object is only a writer.
+Returns the read handle, or undef if this object is only a writer. Use it to
+wait for data with C<select()>, on one pipe or on several:
+
+    use IO::Select;
+
+    $r->blocking(0);
+    my $select = IO::Select->new($r->rh);
+
+    until ($r->eof) {
+        # One read can take several messages out of the pipe, and select()
+        # reports only data that is still in it. Read until nothing is left,
+        # then wait.
+        while (defined(my $msg = $r->read_message)) {
+            ...
+        }
+
+        $select->can_read;
+    }
+
+On Windows C<select()> works only on sockets, so it cannot wait for a pipe.
 
 =item $fh = $p->wh
 
@@ -2175,10 +2194,9 @@ Returns the write handle, or undef if this object is only a reader.
 
 =item $p->read_size($bytes)
 
-Returns how many bytes C<fill_buffer()> tries to read at a time. When given
-a value, it sets the size first. The default is 65536, the default pipe size
-on Linux, or C<SSIZE_MAX> if that is smaller. Setting 0 or undef restores the
-default.
+Returns how many bytes the reader tries to read at a time. Most code never
+needs to change it. When given a value, it sets the size first. The default is
+65536 on most systems. Setting 0 or undef restores the default.
 
 =item $bytes = $p->max_read
 
@@ -2207,33 +2225,13 @@ A call can go over the limit by up to C<read_size()> bytes.
 
 =item $p->use_io_select($bool)
 
-Returns 1 if C<fill_buffer()> waits for data with L<IO::Select>, and 0 if it
-uses a plain C<sysread()>. Either way, a blocking read keeps waiting when a
-signal handler returns. When given a value, it sets the value first. It
-croaks if asked to turn it on when IO::Select is not installed, or to turn it
-off while C<partial_timeout()> is set.
+Returns 1 if the reader waits for data with L<IO::Select>, and 0 if it does
+not. Most code never needs to change it. The default is 1 if IO::Select is
+installed, except on Windows.
 
-The default is 1 when IO::Select is installed, except on Windows. A
-non-blocking reader on Windows checks the pipe with C<PeekNamedPipe()>
-instead. A constructor can set it too:
-C<< Atomic::Pipe->pair(use_io_select => 0) >>.
-
-=item $seconds = $r->partial_timeout
-
-=item $r->partial_timeout($seconds)
-
-Returns the timeout, or undef when none is set, which is the default. When
-given a value, it sets the timeout. When given undef, it turns the timeout
-off.
-
-A timeout lets the reader detect an incomplete message earlier than EOF (see
-L</"LOST MESSAGES">). The timeout only applies when the writer has had plenty
-of time and buffer room to send the rest of the message. The clock for a
-message starts once the reader has found the pipe empty, or has read a pipe's
-worth of data, since the message's last part. Once the timeout has passed, the
-reader still reads what is already in the pipe, and reports the message lost
-only when the pipe is empty or another pipe's worth has been read without the
-rest of it. Blocking readers stop waiting when the timeout passes.
+When given a value, it sets the value first. Croaks if you turn it on and
+IO::Select is not installed, or if you turn it off while C<partial_timeout()>
+is set.
 
 B<NOTES:>
 
@@ -2241,15 +2239,48 @@ B<NOTES:>
 
 =item 1.
 
-A timeout needs C<use_io_select()>. Setting a timeout croaks if
-C<use_io_select()> is off, and C<use_io_select(0)> croaks while a timeout is
-set. Timeouts are not available on Windows.
+Leave it on if the handle itself may be non-blocking, for example because you
+changed the blocking mode of a clone. With it off, reading from such a handle
+returns nothing when the pipe is empty, even if this reader is set to block.
+
+=back
+
+=item $seconds = $r->partial_timeout
+
+=item $r->partial_timeout($seconds)
+
+A timeout lets the reader detect an incomplete message earlier than EOF. If
+the rest of a message does not arrive in time, the message is reported as lost
+(see L</"LOST MESSAGES">). A blocking reader then stops waiting and reports it.
+
+Returns the timeout, or undef when none is set, which is the default. When
+given a value, it sets the timeout. When given undef, it turns the timeout
+off. C<$seconds> must be a positive number, and can be a fraction.
+
+The timeout only applies when the writer has had plenty of time and buffer
+room to send the rest of the message. If the reader falls behind, it first
+reads what is already in the pipe, so the report can come later than
+C<$seconds>.
+
+B<NOTES:>
+
+=over 4
+
+=item 1.
+
+A timeout needs C<use_io_select()>. Croaks if you set a timeout while that is
+off. Timeouts are not available on Windows.
 
 =item 2.
 
 A non-blocking writer leaves parts queued until it next writes or calls
 C<flush()>. If that can take longer than the timeout, the reader reports the
 message as lost, and its remaining parts as lost when they arrive.
+
+=item 3.
+
+A non-blocking reader reports a lost message only when you read. If you wait
+for data with C<can_read()> (see C<rh()>), give that call a timeout too.
 
 =back
 
