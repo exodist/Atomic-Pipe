@@ -1,5 +1,6 @@
 use Test2::V0;
 use Atomic::Pipe;
+use POSIX ();
 BEGIN { *PIPE_BUF = Atomic::Pipe->can('PIPE_BUF') }
 
 BEGIN {
@@ -72,5 +73,10 @@ for my $use_select (io_select_modes()) {
         };
     };
 }
+
+# from_fd('<&=') takes over the descriptor. If it dies, the caller still has it.
+my $fd = POSIX::open(__FILE__, POSIX::O_RDONLY()) // die "Could not open the test file: $!";
+like(dies { Atomic::Pipe->from_fd('<&=', $fd) }, qr/Filehandle is not a pipe/, "from_fd() refuses a file");
+is(POSIX::read($fd, my $data, 3), 3, "and leaves it open");
 
 done_testing;

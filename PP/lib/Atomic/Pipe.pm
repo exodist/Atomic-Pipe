@@ -486,10 +486,13 @@ sub from_fd {
     $class->_check_params(\%params);
 
     my $dir = $MODE_TO_DIR{$mode} // croak "Invalid mode: $mode";
+
+    # Check a copy first. With '&=' the new handle takes over $fd, and closes it
+    # if this method dies.
+    open(my $copy, substr($mode, 0, 2), $fd) or croak "Could not open ($mode) fd$fd: $!";
+    croak "Filehandle is not a pipe (-p check)" unless -p $copy;
+
     open(my $fh, $mode, $fd) or croak "Could not open ($mode) fd$fd: $!";
-
-    croak "Filehandle is not a pipe (-p check)" unless -p $fh;
-
     binmode($fh);
     return $class->_new_from_params(\%params, $dir => $fh);
 }
