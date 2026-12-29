@@ -48,34 +48,9 @@ BEGIN {
         *PIPE_BUF = sub() { 512 };
     }
 
-    if (POSIX->can('SSIZE_MAX') && eval { POSIX::SSIZE_MAX() }) {
-        *SSIZE_MAX = \&POSIX::SSIZE_MAX;
-    }
-    else {
-        # POSIX guarantees SSIZE_MAX is at least 32767 (_POSIX_SSIZE_MAX).
-        *SSIZE_MAX = sub() { 32767 };
-    }
-
-    {
-        # Using the default pipe size as a read size is significantly faster
-        # than a larger value on my test machine.
-        my $read_size = min(SSIZE_MAX(), 65_536);
-        *DEFAULT_READ_SIZE = sub() { $read_size };
-    }
-
-    my $can_thread = $Config{'useithreads'};
-
-    $can_thread &&= !$INC{'Devel/Cover.pm'};
-
-    if (!$can_thread) {
-        *_get_tid = sub() { 0 };
-    }
-    elsif ($INC{'threads.pm'}) {
-        *_get_tid = sub() { threads->tid() };
-    }
-    else {
-        *_get_tid = sub() { $INC{'threads.pm'} ? threads->tid() : 0 };
-    }
+    *_get_tid = $Config{useithreads} && !$INC{'Devel/Cover.pm'}
+        ? sub() { $INC{'threads.pm'} ? threads->tid() : 0 }
+        : sub() { 0 };
 
     if ($^O eq 'MSWin32') {
         local $@;
@@ -143,6 +118,9 @@ use constant FRAME_CHECK   => 0xA55A3CC3;
 use constant BURST_HEAD    => 8;     # FRAME_START, type, length, check
 use constant MESSAGE_HEAD  => 22;    # FRAME_START, type, header, check
 
+# The default pipe size on Linux. Larger reads were slower when measured.
+use constant DEFAULT_READ_SIZE => 65_536;
+
 # Four times 32 KiB, the largest PIPE_BUF of any known platform.
 use constant DEFAULT_MAX_READ => 131_072;
 
@@ -164,7 +142,7 @@ sub throw_invalid {
 sub read_size {
     my $self = shift;
     ($self->{+READ_SIZE}) = @_ if @_;
-    return $self->{+READ_SIZE} ||= DEFAULT_READ_SIZE();
+    return $self->{+READ_SIZE} ||= DEFAULT_READ_SIZE;
 }
 
 sub max_read {
@@ -242,7 +220,7 @@ sub _check_partials {
 
     my $timeout = $self->{+PARTIAL_TIMEOUT};
     my $read    = $self->{_bytes_read} // 0;
-    my $cycle   = $self->size || DEFAULT_READ_SIZE();
+    my $cycle   = $self->size || DEFAULT_READ_SIZE;
     my $now     = _now();
     my $watch   = $state->{watch} //= {};
 
@@ -290,7 +268,7 @@ sub fill_buffer {
 
     $self->{+IN_BUFFER_SIZE} //= 0;
 
-    my $to_read = $self->{+READ_SIZE} || DEFAULT_READ_SIZE();
+    my $to_read = $self->{+READ_SIZE} || DEFAULT_READ_SIZE;
 
     my $use_select = $self->use_io_select;
 
@@ -782,17 +760,10 @@ sub write_blocking {
     my $val = $_[0] ? 1 : 0;
     $self->{+WRITE_BLOCKING} = $val;
 
-    if (IS_WIN32) {
-        $self->_win32_set_pipe_state($val);
-    }
-    else {
-        my $flags = fcntl($wh, &Fcntl::F_GETFL, 0) // croak "Could not read the blocking mode: $!";
-        if   ($val) { $flags &= ~&Fcntl::O_NONBLOCK }
-        else        { $flags |= &Fcntl::O_NONBLOCK }
-        fcntl($wh, &Fcntl::F_SETFL, $flags) || croak "Could not set the blocking mode: $!";
-    }
+    if (IS_WIN32) { $self->_win32_set_pipe_state($val) }
+    else          { $wh->blocking($val) // croak "Could not read the blocking mode: $!" }
 
-    return $self->{+WRITE_BLOCKING};
+    return $val;
 }
 
 sub blocking {
@@ -984,8 +955,7 @@ sub write_burst {
 sub DESTROY {
     my $self = shift;
     local ($., $@, $!, $^E, $?);
-    return if $self->{+HIT_EPIPE} || $self->{+INVALID_STATE};
-    $self->flush(blocking => 1) if $self->{+WH} && $self->pending_output;
+    $self->_flush_before_close if $self->{+WH};
 }
 
 sub pending_output {
@@ -1379,22 +1349,6 @@ sub read_message {
     # Frames would be parsed as plain message headers.
     croak "read_message cannot be used in mixed_data_mode, use get_line_burst_or_data() instead" if $self->{+MIXED_DATA_MODE};
 
-    my ($id, $out, $flags) = $self->_extract_message(%params);
-
-    return unless defined $id;
-
-    if ($flags && $flags & SIZE_UTF8_FLAG) {
-        if ($params{debug}) { $self->_mark_utf8($out->{message}) }
-        else                 { $self->_mark_utf8($out) }
-    }
-
-    return $out;
-}
-
-sub _extract_message {
-    my $self   = shift;
-    my %params = @_;
-
     while (1) {
         croak $self->_error_string($self->_next_error) if $self->{+STATE} && $self->{+STATE}->{errors};
 
@@ -1421,8 +1375,9 @@ sub _extract_message {
 
         next unless defined $message;
 
-        return ($id, $message, $flags) unless $params{debug};
-        return ($id, {message => $message, parts => $parts // [$id], pid => $pid, tid => $tid}, $flags);
+        $self->_mark_utf8($message) if $flags & SIZE_UTF8_FLAG;
+        return $message unless $params{debug};
+        return {message => $message, parts => $parts // [$id], pid => $pid, tid => $tid};
     }
 }
 
@@ -1840,7 +1795,7 @@ C<read_message()>, and C<get_line_burst_or_data()>.
 =item 2.
 
 While XS is in use, overriding private helpers such as C<_write_burst()> or
-C<_extract_message()> in a subclass has no effect, except on
+C<_take_part()> in a subclass has no effect, except on
 C<< read_message(debug => 1) >>.
 
 =back
@@ -2238,8 +2193,7 @@ Returns the write handle, or undef if this object is only a reader.
 
 Returns how many bytes C<fill_buffer()> tries to read at a time. When given
 a value, it sets the size first. The default is 65536, the default pipe size
-on Linux, or C<SSIZE_MAX> if that is smaller. Setting 0 or undef restores the
-default.
+on Linux. Setting 0 or undef restores the default.
 
 =item $bytes = $p->max_read
 

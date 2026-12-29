@@ -590,11 +590,11 @@ static SV *assemble(pTHX_ HV *self, header_t *h, const char *data, STRLEN total)
     return SvREFCNT_inc(acc);
 }
 
-/* Take one part off the input buffer, as _extract_message does without
- * debug. The header stays in the buffer until the whole part is there, so
- * nothing is held in state between calls. Sets *msg (new SV) and *flags when
- * a message completes. PART_NEED_DATA at EOF leaves the reporting of
- * leftover bytes and unfinished messages to the pure-Perl reader. */
+/* Take one part off the input buffer, as the pure-Perl read_message() does.
+ * The header stays in the buffer until the whole part is there, so nothing is
+ * held in state between calls. Sets *msg (new SV) and *flags when a message
+ * completes. PART_NEED_DATA at EOF leaves the reporting of leftover bytes and
+ * unfinished messages to the pure-Perl reader. */
 static int take_message_part(pTHX_ HV *self, SV **msg, U32 *flags) {
     header_t h;
     SV *buf;
