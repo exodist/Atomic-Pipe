@@ -1401,17 +1401,11 @@ lets many writers send messages of any size down one pipe, and the reader
 gets each message whole.
 
 POSIX makes a write to a pipe atomic when it is no larger than C<PIPE_BUF>
-bytes. Atomic::Pipe splits each message into parts that fit, sends each part
-in one write, and reassembles the parts on the reader. L</"WIRE FORMAT">
-shows the bytes it sends. From
-L<https://man7.org/linux/man-pages/man7/pipe.7.html>:
-
-    POSIX.1 says that write(2)s of less than PIPE_BUF bytes must be
-    atomic: the output data is written to the pipe as a contiguous
-    sequence.  Writes of more than PIPE_BUF bytes may be nonatomic: the
-    kernel may interleave the data with data written by other processes.
-    POSIX.1 requires PIPE_BUF to be at least 512 bytes.  (On Linux,
-    PIPE_BUF is 4096 bytes.) [...]
+bytes (4096 on Linux). Data from other writers cannot end up in the middle of
+such a write (see L<pipe(7)|https://man7.org/linux/man-pages/man7/pipe.7.html>).
+Atomic::Pipe splits each message into parts that fit, sends each part in one
+write, and reassembles the parts on the reader. L</"WIRE FORMAT"> shows the
+bytes it sends.
 
 Messages from one process or thread arrive in the order they were sent.
 Messages from different writers can arrive in any order.
@@ -1422,32 +1416,38 @@ B<NOTES:>
 
 =item 1.
 
-Atomic::Pipe relies on POSIX pipe semantics, and some features are missing on
-older systems and some platforms.
+After a fork, call C<close()> on the unused end in each process. The reader
+reaches EOF only once every copy of the write handle is closed, including the
+copy in the reading process. A writer finds out that the reader is gone only
+once every copy of the read handle is closed.
 
 =item 2.
 
-On Windows, Atomic::Pipe needs L<Win32::API> and L<Win32API::File>.
+Use only one reader for each pipe. If two objects or two processes read from
+the same pipe, each of them gets only part of the data, and messages can be
+lost or damaged.
 
 =item 3.
 
-Atomic::Pipe sends the bytes Perl stores for a string, so wide characters
-need no encoding first.
+You can send text in a message without encoding it, and the reader returns an
+equal string. Printed lines and bursts (see C<write_burst()>) arrive as bytes.
+Encode text before you send it that way, and decode it on the reader.
 
 =item 4.
 
-If a message's string is stored as UTF-8, the reader returns an equal string,
-also stored as UTF-8.
+To encode everything that you print in L</"MIXED DATA MODE">, put a layer such
+as C<:utf8> on the handle that you print to. Do not put a layer on the handles
+returned by C<rh()> and C<wh()>. From perl 5.30 on, reads and writes on such a
+handle can die.
 
 =item 5.
 
-Encoding layers such as C<:utf8> work for plain prints and line reads, but
-not for messages or bursts.
+Both ends of a pipe must run the same version of Atomic::Pipe. Mixing
+versions is not supported and can lose messages.
 
 =item 6.
 
-Both ends of a pipe must run the same version of Atomic::Pipe. Mixing
-versions is not supported and can lose messages.
+On Windows, Atomic::Pipe needs L<Win32::API> and L<Win32API::File>.
 
 =item 7.
 
