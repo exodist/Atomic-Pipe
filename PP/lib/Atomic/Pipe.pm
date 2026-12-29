@@ -242,10 +242,12 @@ sub _check_partials {
 
     my ($expired, $wait) = (0, undef);
     for my $tag (sort keys %$buffers) {
-        my $list  = $state->{parts}->{$tag} or next;    # a signal handler has read the rest
-        my $parts = @$list;
-        my $rec   = $watch->{$tag};
-        $rec = $watch->{$tag} = {parts => $parts, read => $read} unless $rec && $rec->{parts} == $parts;
+        # The writer's next message can have as many parts as this one, but its
+        # list of parts is a new one.
+        my $list = $state->{parts}->{$tag} or next;    # a signal handler has read the rest
+        my $rec  = $watch->{$tag};
+        $rec = $watch->{$tag} = {list => $list, parts => scalar(@$list), read => $read}
+            unless $rec && $rec->{list} == $list && $rec->{parts} == @$list;
         $rec->{start} //= $now if $drained || $read - $rec->{read} >= $cycle;
 
         my $left = defined($rec->{start}) ? $rec->{start} + $timeout - $now : $timeout;
