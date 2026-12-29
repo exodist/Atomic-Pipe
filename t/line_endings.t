@@ -161,10 +161,11 @@ subtest peek_partial_line => sub {
 
     is([$r->get_line_burst_or_data(peek_line => 1)], [line => "first\n"], "complete line first");
     is([$r->get_line_burst_or_data(peek_line => 1)], [peek => "partial"], "partial line offered as a peek");
-    is([$r->get_line_burst_or_data], [], "nothing without peek_line");
+    is([$r->get_line_burst_or_data(peek_line => 0)], [], "nothing without peek_line");
 
     syswrite($w->wh, " done\n") or die "Could not write: $!";
     is([$r->get_line_burst_or_data(peek_line => 1)], [line => "partial done\n"], "line completes");
+    is([$r->get_line_burst_or_data(peek_line => 1)], [], "nothing is left to peek at");
 };
 
 done_testing;
