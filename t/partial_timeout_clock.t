@@ -1,12 +1,22 @@
 use Test2::V0;
 use Atomic::Pipe;
+use Time::HiRes ();
 
 skip_all "Needs IO::Select" unless Atomic::Pipe->HAVE_IO_SELECT;
 skip_all "Needs select() on pipes" if $^O eq 'MSWin32';
 
+no warnings 'redefine';
+
+{
+    local *Time::HiRes::clock_gettime = sub (;$) { -1 };
+    my $got;
+    my $warnings = warnings { $got = Atomic::Pipe::_now() };
+    ok($got > 0, "a monotonic clock that does not work is not used");
+    is($warnings, [], "no warnings");
+}
+
 # The time that partial_timeout() works with, so this test does not wait
 my $now;
-no warnings 'redefine';
 *Atomic::Pipe::_now = sub { $now };
 
 for my $mixed (0, 1) {

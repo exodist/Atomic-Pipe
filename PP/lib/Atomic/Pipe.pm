@@ -207,9 +207,11 @@ sub partial_timeout {
 sub _now {
     require Time::HiRes;
     my $mono = eval { Time::HiRes::CLOCK_MONOTONIC() };
-    my $clock = (defined($mono) && eval { Time::HiRes::clock_gettime($mono); 1 })
+
+    # A clock that does not work returns -1 (GNU/Hurd with glibc before 2.41)
+    my $clock = (defined($mono) && eval { Time::HiRes::clock_gettime($mono) >= 0 })
         ? sub { Time::HiRes::clock_gettime($mono) }
-        : \&Time::HiRes::time;
+        : sub { Time::HiRes::time() };
 
     no warnings 'redefine';
     *_now = $clock;
