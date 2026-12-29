@@ -4,6 +4,7 @@
 #include "XSUB.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -23,7 +24,12 @@
 #define SIZE_UTF8_FLAG 0x40000000U
 #define SIZE_CONT_FLAG 0x20000000U
 #define SIZE_MASK      0x1FFFFFFFU
-#define STACK_FRAME    8192
+
+/* Atomic::Pipe gets PIPE_BUF from POSIX.pm, which returns this macro, or uses
+ * 512. No frame is longer. */
+#ifndef PIPE_BUF
+#define PIPE_BUF 512
+#endif
 
 /* Mixed data mode frames, as in Atomic::Pipe. */
 #define FRAME_START   '\x0E'
@@ -179,28 +185,6 @@ static U32 header_check(const char *header) {
 
 /* {{{ Writing */
 
-/* BOOT sets this if Atomic::Pipe is already loaded, so threads do not race
- * to set it. Otherwise the first get_pipe_buf() call sets it. */
-static IV pipe_buf = 0;
-
-static IV get_pipe_buf(pTHX) {
-    if (!pipe_buf) {
-        dSP;
-        I32 n;
-        ENTER;
-        SAVETMPS;
-        PUSHMARK(SP);
-        PUTBACK;
-        n = call_pv("Atomic::Pipe::PIPE_BUF", G_SCALAR | G_NOARGS);
-        SPAGAIN;
-        pipe_buf = n ? POPi : 512;
-        PUTBACK;
-        FREETMPS;
-        LEAVE;
-    }
-    return pipe_buf;
-}
-
 static int write_fd(pTHX_ HV *self) {
     SV *wh = fetch(aTHX_ self, "wh");
     IO *io;
@@ -310,16 +294,6 @@ static int write_frame(pTHX_ HV *self, int fd, const char *frame, STRLEN size) {
 static void wait_for_room(void) {
     struct timespec ts = { 0, 1000000 };
     nanosleep(&ts, NULL);
-}
-
-/* A buffer for one framed part, on the stack unless PIPE_BUF is unusually
- * large. The heap copy is freed when the caller's enclosing scope is left. */
-static char *frame_buffer(pTHX_ char *stack, STRLEN need) {
-    char *heap;
-    if (need <= STACK_FRAME) return stack;
-    Newx(heap, need, char);
-    SAVEFREEPV(heap);
-    return heap;
 }
 
 static AV *out_queue(pTHX_ HV *self, bool create) {
@@ -608,7 +582,7 @@ static int take_message_part(pTHX_ HV *self, SV **msg, U32 *flags) {
 
             /* Plain mode has no frame marker to find the next part by, so a size
              * no writer could have sent means the stream is misaligned for good. */
-            if (h.size > (U32)(get_pipe_buf(aTHX) - PSIZE))
+            if (h.size > PIPE_BUF - PSIZE)
                 throw_invalid(aTHX_ self, form("Impossible message part size %lu, the stream is misaligned", (unsigned long)h.size));
 
             if (SvCUR(buf) >= PSIZE + h.size) break;
@@ -653,15 +627,15 @@ static void mixed_message(pTHX_ SV *msg, U32 flags, mixed_result_t *res) {
 /* True when the frame header at pv could have come from a writer: its length
  * fits in one atomic write, and its check matches. Keep in step with
  * _frame_ok() in Atomic::Pipe. */
-static bool frame_ok(pTHX_ const char *pv, char type) {
+static bool frame_ok(const char *pv, char type) {
     if (type == FRAME_BURST) {
         U32 size = ((U32)(U8)pv[2] << 8) | (U8)pv[3];
-        return (IV)(size + BURST_HEAD) <= get_pipe_buf(aTHX) && get_be32(pv + 4) == (size ^ FRAME_CHECK);
+        return size + BURST_HEAD <= PIPE_BUF && get_be32(pv + 4) == (size ^ FRAME_CHECK);
     }
     else {
         U32 size;
         Copy(pv + 14, &size, 1, U32);
-        return (IV)(size & SIZE_MASK) <= get_pipe_buf(aTHX) - MESSAGE_HEAD && get_be32(pv + 18) == header_check(pv + 2);
+        return (size & SIZE_MASK) <= PIPE_BUF - MESSAGE_HEAD && get_be32(pv + 18) == header_check(pv + 2);
     }
 }
 
@@ -681,7 +655,7 @@ static int take_frame(pTHX_ HV *self, SV *lines, mixed_result_t *res) {
         /* A real frame is one atomic write, so a header cut short at EOF was
          * printed text. */
         if (have < head && !eof) return TAKE_NEED;
-        if (have < head || !frame_ok(aTHX_ pv, type)) type = 0;
+        if (have < head || !frame_ok(pv, type)) type = 0;
     }
 
     if (type == FRAME_BURST) {
@@ -819,9 +793,6 @@ MODULE = Atomic::Pipe::XS  PACKAGE = Atomic::Pipe::XS
 
 PROTOTYPES: DISABLE
 
-BOOT:
-    if (get_cv("Atomic::Pipe::PIPE_BUF", 0)) (void)get_pipe_buf(aTHX);
-
 void
 write_message(self_sv, data_sv = &PL_sv_undef, ...)
         SV *self_sv
@@ -834,15 +805,14 @@ write_message(self_sv, data_sv = &PL_sv_undef, ...)
         U32 utf8;
         AV *queue;
         bool blocking, queue_only;
-        char stack[STACK_FRAME];
-        char *frame;
+        char frame[PIPE_BUF];
         int fd, pid, thread;
 
         SvGETMAGIC(data_sv);
         if (!SvOK(data_sv)) croak("write_message requires a defined message");
 
         lead  = truthy(aTHX_ self, "mixed_data_mode") ? 2 : 0;
-        chunk = (STRLEN)get_pipe_buf(aTHX) - (lead ? MESSAGE_HEAD : PSIZE);
+        chunk = PIPE_BUF - (lead ? MESSAGE_HEAD : PSIZE);
 
         blocking   = write_blocking(aTHX_ self, NULL);
 
@@ -864,7 +834,6 @@ write_message(self_sv, data_sv = &PL_sv_undef, ...)
         queue_only = queue && av_len(queue) >= 0;
         parts      = dlen / chunk + ((dlen % chunk) ? 1 : 0);
         if (!parts) parts = 1;    /* an empty message is still one part */
-        frame      = frame_buffer(aTHX_ stack, (lead ? MESSAGE_HEAD : PSIZE) + chunk);
         if (lead) {
             frame[0] = FRAME_START;
             frame[1] = FRAME_MESSAGE;
@@ -911,18 +880,16 @@ write_burst(self_sv, data_sv = &PL_sv_undef, ...)
         const char *data;
         AV *queue;
         bool blocking;
-        char stack[STACK_FRAME];
-        char *frame;
+        char frame[PIPE_BUF];
         int thread;
 
         SvGETMAGIC(data_sv);
         if (!SvOK(data_sv)) croak("write_burst requires defined data");
 
-        /* tid() and get_pipe_buf() may call into Perl, where a signal handler
-         * can change the caller's string, so call them before reading it. */
+        /* tid() may call into Perl, where a signal handler can change the
+         * caller's string, so call it before reading it. */
         blocking = write_blocking(aTHX_ self, NULL);
         thread   = tid(aTHX);
-        (void)get_pipe_buf(aTHX);
 
         /* The stored bytes, as they are. A burst has no header to mark UTF-8. */
         data = SvPV_nomg(data_sv, dlen);
@@ -930,8 +897,7 @@ write_burst(self_sv, data_sv = &PL_sv_undef, ...)
         queue = out_queue(aTHX_ self, FALSE);
 
         if (truthy(aTHX_ self, "mixed_data_mode")) {
-            if (dlen > MAX_BURST || dlen + BURST_HEAD > (STRLEN)get_pipe_buf(aTHX)) XSRETURN_UNDEF;
-            frame    = frame_buffer(aTHX_ stack, dlen + BURST_HEAD);
+            if (dlen > MAX_BURST || dlen + BURST_HEAD > PIPE_BUF) XSRETURN_UNDEF;
             frame[0] = FRAME_START;
             frame[1] = FRAME_BURST;
             frame[2] = (char)(dlen >> 8);
@@ -941,7 +907,7 @@ write_burst(self_sv, data_sv = &PL_sv_undef, ...)
             data = frame;
             dlen += BURST_HEAD;
         }
-        else if (dlen > (STRLEN)get_pipe_buf(aTHX)) {
+        else if (dlen > PIPE_BUF) {
             XSRETURN_UNDEF;
         }
         else if (!dlen) {
