@@ -891,9 +891,7 @@ sub reader {
     return 1;
 }
 
-# Buffered bursts from non-blocking writes must not be silently dropped when
-# the write handle goes away (DESTROY would also croak trying to flush them
-# without a handle).
+# Send queued output now. It cannot be sent once the write handle is closed.
 sub _flush_before_close {
     my $self = shift;
     return if $self->{+HIT_EPIPE} || $self->{+INVALID_STATE};
@@ -1364,7 +1362,7 @@ sub _extract_message {
 
 # Use the optional XS backend when it is installed. This runs after every
 # sub above is compiled, so the pure-Perl versions stay reachable as
-# _pp_<name> for the XS code to call on debug reads.
+# _pp_<name>. The XS code calls them for debug reads and lost messages.
 my $BACKEND = 'PP';
 unless (IS_WIN32 || $ENV{ATOMIC_PIPE_NO_XS}) {
     local $@;

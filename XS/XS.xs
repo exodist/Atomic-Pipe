@@ -25,7 +25,7 @@
 #define SIZE_MASK      0x1FFFFFFFU
 #define STACK_FRAME    8192
 
-/* Mixed data mode frames, as in Atomic::Pipe. */
+/* Mixed data mode frames. Keep in step with the constants in Atomic::Pipe. */
 #define FRAME_START   '\x0E'
 #define FRAME_MESSAGE '\x10'
 #define FRAME_BURST   '\x11'
@@ -357,7 +357,8 @@ static void drop_inherited_output(pTHX_ HV *self, int thread) {
     if (slen != (STRLEN)len || memNE(spv, owner, len)) av_clear(queue);
 }
 
-/* Queue a frame the same way the pure-Perl writer does. */
+/* Add a frame to the queue. If the queue was empty, record this process and
+ * thread as its owner. */
 static void queue_frame(pTHX_ HV *self, int thread, const char *frame, STRLEN size) {
     AV *queue = out_queue(aTHX_ self, TRUE);
 
@@ -569,10 +570,10 @@ static SV *assemble(pTHX_ SV *self_sv, HV *self, header_t *h, const char *data) 
     return SvREFCNT_inc(acc);
 }
 
-/* Take one part off the input buffer, as _extract_message does without
- * debug. The header stays in the buffer until the whole part is there, so
- * nothing is held in state between calls. Sets *msg (new SV) and *flags when
- * a message completes. PART_NEED_DATA at EOF leaves the reporting of
+/* Take one part off the input buffer. Keep in step with _extract_message() in
+ * Atomic::Pipe. The header stays in the buffer until the whole part is there,
+ * so nothing is held in state between calls. Sets *msg (new SV) and *flags
+ * when a message completes. PART_NEED_DATA at EOF leaves the reporting of
  * leftover bytes and unfinished messages to the pure-Perl reader. */
 static int take_message_part(pTHX_ SV *self_sv, HV *self, SV **msg, U32 *flags) {
     header_t h;
@@ -597,7 +598,8 @@ static int take_message_part(pTHX_ SV *self_sv, HV *self, SV **msg, U32 *flags) 
 }
 
 /* Turn the bytes of a message sent with SIZE_UTF8_FLAG back into the string
- * the writer had, stored as UTF-8 just as it was sent, as _mark_utf8 does. */
+ * the writer had, stored as UTF-8 just as it was sent. Keep in step with
+ * _mark_utf8() in Atomic::Pipe. */
 static void mark_utf8(pTHX_ SV *sv) {
     (void)sv_utf8_decode(sv);
     sv_utf8_upgrade(sv);
