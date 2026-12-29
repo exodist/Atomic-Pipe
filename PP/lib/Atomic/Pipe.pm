@@ -7,18 +7,6 @@ our $VERSION = '0.038';
 use IO::Handle();
 use Fcntl();
 
-# A __DIE__ hook of the program must not report what an eval in this file
-# catches while the module loads.
-BEGIN {
-    local $SIG{__DIE__};
-    if (eval { require IO::Select; 1 }) {
-        *HAVE_IO_SELECT = sub() { 1 };
-    }
-    else {
-        *HAVE_IO_SELECT = sub() { 0 };
-    }
-}
-
 use Carp qw/croak confess/;
 use Config qw/%Config/;
 use List::Util qw/min/;
@@ -36,6 +24,8 @@ BEGIN {
 }
 
 BEGIN {
+    # A __DIE__ hook of the program must not report what an eval in this file
+    # catches while the module loads.
     local $SIG{__DIE__};
 
     # POSIX says writes of 512 or less are atomic, but some platforms allow for
@@ -92,7 +82,6 @@ use constant LINES          => 'lines';
 use constant SEARCHED       => 'searched';
 use constant INVALID_STATE  => 'invalid_state';
 use constant HIT_EPIPE      => 'hit_epipe';
-use constant USE_IO_SELECT  => 'use_io_select';
 use constant PARTIAL_TIMEOUT => 'partial_timeout';
 # Bit 30 of the 32-bit part size in a message header marks a message whose
 # string was stored as UTF-8, so the reader can mark it again. Bit 29 marks
@@ -150,20 +139,6 @@ sub max_read {
     return $self->{+MAX_READ};
 }
 
-sub use_io_select {
-    my $self = shift;
-    if (@_) {
-        croak "IO::Select is not installed, cannot enable use_io_select" if $_[0] && !HAVE_IO_SELECT;
-        croak "Cannot turn off use_io_select while partial_timeout is set"
-            if !$_[0] && $self->{+PARTIAL_TIMEOUT} && $self->{+RH};
-        $self->{+USE_IO_SELECT} = $_[0] ? 1 : 0;
-        delete $self->{_select} unless $_[0];
-    }
-    return 0 unless HAVE_IO_SELECT;
-    my $val = $self->{+USE_IO_SELECT};
-    return defined($val) ? ($val ? 1 : 0) : IS_WIN32 ? 0 : 1;
-}
-
 sub partial_timeout {
     my $self = shift;
 
@@ -175,7 +150,6 @@ sub partial_timeout {
             croak "partial_timeout must be a positive number of seconds"
                 unless Scalar::Util::looks_like_number($seconds) && $seconds > 0;
             croak "partial_timeout is not supported on Windows" if IS_WIN32;
-            croak "partial_timeout requires use_io_select" unless $self->use_io_select;
         }
         $self->{+PARTIAL_TIMEOUT} = $seconds;
         delete $self->{+STATE}->{watch} if $self->{+STATE};    # clocks restart
@@ -269,54 +243,46 @@ sub fill_buffer {
     # in the middle of a statement that uses it.
     $self->{+IN_BUFFER} //= '';
 
-    my $to_read = $self->{+READ_SIZE} || DEFAULT_READ_SIZE;
+    my $to_read  = $self->{+READ_SIZE} || DEFAULT_READ_SIZE;
+    my $blocking = $self->{+READ_BLOCKING} // 1;
+    my $timeout  = $self->{+PARTIAL_TIMEOUT};
 
-    my $use_select = $self->use_io_select;
+    if (IS_WIN32) {
+        $to_read = min($self->_win32_pipe_ready(), $to_read) unless $blocking;
+        return 0 unless $to_read;
+    }
 
-    if ($use_select) {
-        my $sel      = $self->{_select} //= IO::Select->new($rh);
-        my $blocking = $self->{+READ_BLOCKING} // 1;
-        my $timeout  = $self->{+PARTIAL_TIMEOUT};
+    # select() does the waiting, because other handles can share the blocking
+    # mode of this one. If a signal handler closed the handle, a new file can
+    # have its descriptor, so look that up each time. The sysread below reports
+    # a closed handle.
+    while (!IS_WIN32 && defined(my $fd = fileno($rh))) {
+        vec(my $fds = '', $fd, 1) = 1;
 
-        # IO::Select ignores a closed handle. If a signal handler closed it, a
-        # new file can have its descriptor, and the select would wait for that
-        # file. The sysread below reports a closed handle.
-        while (defined fileno($rh)) {
-            my ($expired, $wait) = $timeout ? $self->_check_partials(0) : (0, undef);
-            return 0 if $expired;
+        my ($expired, $wait) = $timeout ? $self->_check_partials(0) : (0, undef);
+        return 0 if $expired;
 
-            # Look without waiting first, so an empty pipe is seen as empty
-            # even when other writers keep a blocking wait short.
-            if ($timeout || !$blocking) {
-                local $! = 0;
-                last if $sel->can_read(0);
+        # Look without waiting first, so an empty pipe is seen as empty even
+        # when other writers keep a blocking wait short.
+        if ($timeout || !$blocking) {
+            my $ready = select(my $set = $fds, undef, undef, 0);
 
-                # A select error is left for the sysread below to report.
-                last if $! && !$RETRY_ERRNO{0 + $!};
+            # A select error is left for the sysread below to report.
+            last if $ready > 0 || ($ready < 0 && !$RETRY_ERRNO{0 + $!});
 
-                # Nothing to read: the pipe is empty, so every writer had room.
-                if ($timeout && !$RETRY_ERRNO{0 + $!}) {
-                    ($expired, $wait) = $self->_check_partials(1);
-                    return 0 if $expired;
-                }
-                return 0 unless $blocking;
+            # Nothing to read: the pipe is empty, so every writer had room.
+            if ($timeout && !$ready) {
+                ($expired, $wait) = $self->_check_partials(1);
+                return 0 if $expired;
             }
-
-            # A blocking reader waits no longer than the next deadline.
-            local $! = 0;
-            last if $sel->can_read($wait);
-
-            # A signal or the deadline ended the wait, so wait again. A
-            # select error is left for the sysread below to report.
-            next if !$! || $RETRY_ERRNO{0 + $!};
-            last;
+            return 0 unless $blocking;
         }
-    }
-    elsif (IS_WIN32 && defined($self->{+READ_BLOCKING}) && !$self->{+READ_BLOCKING}) {
-        $to_read = min($self->_win32_pipe_ready(), $to_read);
-    }
 
-    return 0 unless $to_read;
+        # A blocking reader waits no longer than the next deadline. If that or
+        # a signal ended the wait, it waits again.
+        my $ready = select($fds, undef, undef, $wait);
+        last if $ready > 0 || ($ready < 0 && !$RETRY_ERRNO{0 + $!});
+    }
 
     while (1) {
         # A signal handler can die between two statements or at a logical
@@ -388,7 +354,7 @@ my %MODE_TO_DIR = (
 );
 
 # Options the constructors accept.
-my %PARAMS = map { $_ => 1 } qw/max_read mixed_data_mode partial_timeout read_blocking read_size use_io_select write_blocking/;
+my %PARAMS = map { $_ => 1 } qw/max_read mixed_data_mode partial_timeout read_blocking read_size write_blocking/;
 
 sub _check_params {
     my ($class, $params) = @_;
@@ -396,9 +362,6 @@ sub _check_params {
     for my $key (sort keys %$params) {
         croak "Unknown option '$key'. Valid options: " . join(', ', sort keys %PARAMS) unless $PARAMS{$key};
     }
-
-    croak "IO::Select is not installed, cannot enable use_io_select"
-        if $params->{+USE_IO_SELECT} && !HAVE_IO_SELECT;
 }
 
 sub read_fifo {
@@ -854,7 +817,7 @@ sub clone_reader {
 # than changing it.
 sub _clone {
     my $self = shift;
-    my @keys = (READ_SIZE(), MAX_READ(), USE_IO_SELECT(), MIXED_DATA_MODE(), READ_BLOCKING(), WRITE_BLOCKING(), PARTIAL_TIMEOUT());
+    my @keys = (READ_SIZE(), MAX_READ(), MIXED_DATA_MODE(), READ_BLOCKING(), WRITE_BLOCKING(), PARTIAL_TIMEOUT());
     return bless({@_, map { exists($self->{$_}) ? ($_ => $self->{$_}) : () } @keys}, ref($self));
 }
 
@@ -1787,12 +1750,6 @@ full pipe, or C<< read_message(debug => 1) >>.
 
 =back
 
-=item $bool = Atomic::Pipe->HAVE_IO_SELECT
-
-Returns 1 if L<IO::Select> is installed, and 0 otherwise. When IO::Select
-is installed, C<fill_buffer()> uses it by default to wait for the pipe to
-become readable, except on Windows.
-
 =item ($r, $w) = Atomic::Pipe->pair
 
 =item ($r, $w) = Atomic::Pipe->pair(%params)
@@ -1812,8 +1769,6 @@ B<Arguments:>
 =item * read_blocking => $bool - Optional: Sets C<read_blocking()> on a reader. A writer ignores it.
 
 =item * read_size => $bytes - Optional: Sets C<read_size()>.
-
-=item * use_io_select => $bool - Optional: Sets C<use_io_select()>. Croaks if true and IO::Select is not installed.
 
 =item * write_blocking => $bool - Optional: Sets C<write_blocking()> on a writer. A reader ignores it.
 
@@ -2210,22 +2165,6 @@ A call can go over the limit by up to C<read_size()> bytes.
 
 =back
 
-=item $bool = $p->use_io_select
-
-=item $p->use_io_select($bool)
-
-Returns 1 if C<fill_buffer()> waits for data with L<IO::Select>, or with
-C<poll()> in the XS backend, and 0 if it uses a plain C<sysread()>. Either way,
-a blocking read keeps waiting when a signal handler returns. When given a
-value, it sets the value first. It croaks if asked to turn it on when
-IO::Select is not installed, or to turn it off while C<partial_timeout()> is
-set.
-
-The default is 1 when IO::Select is installed, except on Windows. A
-non-blocking reader on Windows checks the pipe with C<PeekNamedPipe()>
-instead. A constructor can set it too:
-C<< Atomic::Pipe->pair(use_io_select => 0) >>.
-
 =item $seconds = $r->partial_timeout
 
 =item $r->partial_timeout($seconds)
@@ -2249,9 +2188,7 @@ B<NOTES:>
 
 =item 1.
 
-A timeout needs C<use_io_select()>. Setting a timeout croaks if
-C<use_io_select()> is off, and C<use_io_select(0)> croaks while a timeout is
-set. Timeouts are not available on Windows.
+Timeouts are not available on Windows.
 
 =item 2.
 
@@ -2333,19 +2270,18 @@ Returns 1 if this object has only the write handle, and undef otherwise.
 =item $r = $p->clone_reader
 
 Returns a new reader on a copy of the read handle. The clone keeps mixed data
-mode, C<read_size()>, C<max_read()>, C<use_io_select()>,
-C<partial_timeout()>, and the blocking setting. The two handles share one
-O_NONBLOCK flag, so setting the blocking mode on one object changes the
-other's handle too. Each object still keeps its own setting, which decides
-whether it waits for data, so set the mode on both.
+mode, C<read_size()>, C<max_read()>, C<partial_timeout()>, and the blocking
+setting. The two handles share one O_NONBLOCK flag, so setting the blocking
+mode on one object changes the other's handle too. Each object still keeps its
+own setting, which decides whether it waits for data, so set the mode on both.
 
 =item $w = $p->clone_writer
 
 Returns a new writer on a copy of the write handle. The clone keeps mixed data
-mode, C<read_size()>, C<max_read()>, C<use_io_select()>, and the blocking
-setting. The two handles share one O_NONBLOCK flag, so setting the blocking
-mode on one object changes the other's handle too. Each object still keeps its
-own setting, which decides whether it waits for room, so set the mode on both.
+mode, C<read_size()>, C<max_read()>, and the blocking setting. The two handles
+share one O_NONBLOCK flag, so setting the blocking mode on one object changes
+the other's handle too. Each object still keeps its own setting, which decides
+whether it waits for room, so set the mode on both.
 
 B<NOTES:>
 

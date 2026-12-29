@@ -2,7 +2,6 @@ use Test2::V0;
 use Atomic::Pipe;
 use Time::HiRes ();
 
-skip_all "Needs IO::Select" unless Atomic::Pipe->HAVE_IO_SELECT;
 skip_all "Needs select() on pipes" if $^O eq 'MSWin32';
 
 no warnings 'redefine';

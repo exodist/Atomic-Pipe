@@ -308,17 +308,15 @@ static SV *in_buffer(pTHX_ HV *self) {
 }
 
 /* One read into the input buffer, as the pure-Perl fill_buffer() does it.
- * Returns the number of bytes, or -1 for what that code has to do: report an
- * error, watch a partial_timeout, or read without select(). poll() does the
- * waiting, because other handles can share the blocking mode of this one. */
+ * Returns the number of bytes, or -1 if that code has to report an error or
+ * watch a partial_timeout. poll() does the waiting, because other handles can
+ * share the blocking mode of this one. */
 static IV read_pipe(pTHX_ HV *self) {
-    SV *blocking  = fetch(aTHX_ self, "read_blocking");
-    SV *io_select = fetch(aTHX_ self, "use_io_select");
-    int timeout   = !blocking || SvTRUE(blocking) ? -1 : 0;
-    IV size       = fetch_iv(aTHX_ self, "read_size");
+    SV *blocking = fetch(aTHX_ self, "read_blocking");
+    int timeout  = !blocking || SvTRUE(blocking) ? -1 : 0;
+    IV size      = fetch_iv(aTHX_ self, "read_size");
 
-    if (size < 0 || (io_select && !SvTRUE(io_select)) || truthy(aTHX_ self, "partial_timeout") || fetch(aTHX_ self, "invalid_state"))
-        return -1;
+    if (size < 0 || truthy(aTHX_ self, "partial_timeout") || fetch(aTHX_ self, "invalid_state")) return -1;
     if (!size) size = 65536;    /* the default of read_size() */
 
     for (;;) {

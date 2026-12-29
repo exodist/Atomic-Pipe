@@ -2,7 +2,6 @@ use Test2::V0;
 use Atomic::Pipe;
 BEGIN { *PIPE_BUF = Atomic::Pipe->can('PIPE_BUF') }
 
-skip_all "Needs IO::Select" unless Atomic::Pipe->HAVE_IO_SELECT;
 skip_all "Needs select() on pipes" if $^O eq 'MSWin32';
 
 # A writer that stops between the parts of a message, while other writers
@@ -40,17 +39,11 @@ subtest options => sub {
     like(dies { $w->partial_timeout(1) }, qr/Not a reader/, "and cannot set it");
     is($r->clone_reader->partial_timeout, 2, "clones keep it");
 
-    my $both = Atomic::Pipe->new(partial_timeout => 1);
-    $both->writer;
-    ok(lives { $both->use_io_select(0) }, "a writer split off a reader with a timeout can turn select off");
-
     like(dies { Atomic::Pipe->pair(partial_timeout => 0) },      qr/positive number/, "0 is rejected");
     like(dies { Atomic::Pipe->pair(partial_timeout => 'abc') },  qr/positive number/, "junk is rejected");
-    like(dies { Atomic::Pipe->pair(partial_timeout => 1, use_io_select => 0) }, qr/requires use_io_select/, "needs use_io_select");
-    like(dies { $r->use_io_select(0) }, qr/Cannot turn off use_io_select while partial_timeout is set/, "use_io_select stays on");
 
     $r->partial_timeout(undef);
-    ok(lives { $r->use_io_select(0) }, "once the timeout is cleared, select can go");
+    is($r->partial_timeout, undef, "undef turns it off");
 };
 
 subtest 'blocking reader, plain' => sub {
