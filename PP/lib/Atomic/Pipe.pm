@@ -1488,62 +1488,38 @@ These numbers come from one writer process and one reader on Linux, perl
 
     my ($r, $w) = Atomic::Pipe->pair;
 
-    # $parts is the number of atomic parts the message was split into,
-    # always 1 or more. You can ignore it.
-    my $parts = $w->write_message("Hello");
+    # Start three writers.
+    for my $n (1 .. 3) {
+        my $pid = fork // die "Could not fork: $!";
+        next if $pid;
 
-    # $msg is "Hello"
-    my $msg = $r->read_message;
+        $r->close;
+        $w->write_message("Hello from writer $n");
+        exit 0;
+    }
 
-    # Make the reader non-blocking:
+    # Close this copy of the writer, or the loop below never ends.
+    $w->close;
+
+    # Each read waits for a message. Once every writer has closed the pipe,
+    # it returns undef.
+    while (defined(my $msg = $r->read_message)) {
+        print "$msg\n";
+    }
+
+To read and write without waiting, turn blocking off:
+
+    # If no message is ready, $msg is undef.
     $r->blocking(0);
+    my $msg = $r->read_message;
 
     # A non-blocking writer uses a queue. Later writes and flush() send what
     # is queued. Destroying the writer blocks until the queue is sent.
     $w->blocking(0);
+    $w->write_message("Hello");
 
-    # Nothing was sent and the reader does not block, so $msg2 is undef.
-    my $msg2 = $r->read_message;
-
-Several writers in forked processes:
-
-=for highlighter language=perl
-
-    use Test2::V0;
-    use Test2::Require::RealFork;
-    use Test2::IPC;
-    use Atomic::Pipe;
-
-    my ($r, $w) = Atomic::Pipe->pair;
-
-    # Forks and runs your coderef, then exits.
-    sub worker(&) {
-        my ($code) = @_;
-        my $pid = fork // die "Could not fork: $!";
-        return $pid if $pid;
-        $code->();
-        exit 0;
-    }
-
-    my $size = Atomic::Pipe->PIPE_BUF;
-
-    my @pids;
-    push @pids => worker { is($w->write_message("aa" x $size), 3, "$$ Wrote 3 chunks") };
-    push @pids => worker { is($w->write_message("bb" x $size), 3, "$$ Wrote 3 chunks") };
-    push @pids => worker { is($w->write_message("cc" x $size), 3, "$$ Wrote 3 chunks") };
-
-    my @messages = ();
-    push @messages => $r->read_message for 1 .. 3;
-
-    is(
-        [sort @messages],
-        [sort(('aa' x $size), ('bb' x $size), ('cc' x $size))],
-        "Got all 3 long messages, not mangled or mixed, order not guaranteed"
-    );
-
-    waitpid($_, 0) for @pids;
-
-    done_testing;
+To read what a process prints as well as its messages, see
+L</"MIXED DATA MODE">. To wait for several pipes at once, see C<rh()>.
 
 =head1 MIXED DATA MODE
 
