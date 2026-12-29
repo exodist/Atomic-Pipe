@@ -13,13 +13,8 @@ subtest interop => sub {
     my ($r, $w) = Atomic::Pipe->pair;
     $w->blocking(0);
     $r->blocking(0);
-    {
-        # _pp_write_message() calls flush(), which is the XS one unless replaced.
-        no warnings 'redefine';
-        local *Atomic::Pipe::flush = Atomic::Pipe->can('_pp_flush');
-        $w->_pp_write_message($_) for @messages;
-    }
-    $w->write_message($_) for @messages;
+    $w->_pp_write_message($_) for @messages;
+    $w->write_message($_)     for @messages;
 
     for my $round (qw/pp xs/) {
         for my $msg (@messages) {
@@ -45,15 +40,11 @@ subtest same_mixed_bytes => sub {
         # Read as the writer goes, since a small pipe cannot hold a long
         # message.
         my ($bytes, $buf) = ('', '');
-        {
-            no warnings 'redefine';
-            local *Atomic::Pipe::flush = Atomic::Pipe->can('_pp_flush') if $method =~ m/^_pp_/;
-            $w->$method(@args);
-            while (1) {
-                $bytes .= $buf while sysread($r->rh, $buf, 65536);
-                last unless $w->pending_output;
-                $w->flush;
-            }
+        $w->$method(@args);
+        while (1) {
+            $bytes .= $buf while sysread($r->rh, $buf, 65536);
+            last unless $w->pending_output;
+            $w->flush;
         }
         $w->close;
         return $bytes;

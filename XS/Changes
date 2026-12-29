@@ -11,6 +11,7 @@
     - A long line that arrives in many pieces, or that holds many \x0E bytes, is read much faster. Before, the reader searched the whole line for a line end again each time.
     - Reading lines, bursts and messages in mixed data mode takes about 10% less CPU time.
     - Support the no_read option of get_line_burst_or_data().
+    - Writing short messages and bursts takes 5% to 10% less CPU time. Output that a non-blocking writer queues while the pipe is full takes more.
 
 0.004     2026-12-27 10:53:30-08:00 America/Los_Angeles
 

@@ -27,11 +27,12 @@ Atomic::Pipe::XS - Optional XS backend for Atomic::Pipe.
 
 When this distribution is installed, L<Atomic::Pipe> loads it and uses C
 versions of its busiest methods: C<write_message()>, C<write_burst()>,
-C<flush()>, C<read_message()>, and C<get_line_burst_or_data()>. Nothing about
-the API or the bytes on the pipe changes. Reading and writing small messages
-is several times faster.
+C<read_message()>, and C<get_line_burst_or_data()>. Nothing about the API or
+the bytes on the pipe changes. Reading and writing small messages is several
+times faster.
 
-C<< read_message(debug => 1) >> still uses the pure-Perl code.
+C<< read_message(debug => 1) >> still uses the pure-Perl code. So does output
+that waits in the queue of a non-blocking writer.
 
 The backend is not used on Windows, or when the C<ATOMIC_PIPE_NO_XS>
 environment variable is true. C<< Atomic::Pipe->BACKEND >> returns C<'XS'> or

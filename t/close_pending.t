@@ -71,6 +71,22 @@ subtest 'a signal handler ends a close() that waits' => sub {
     ok(!$w->wh, "the pipe is closed");
 };
 
+subtest 'new output goes behind the pending output' => sub {
+    for my $method (qw/write_message write_burst/) {
+        my ($r, $w) = Atomic::Pipe->pair(mixed_data_mode => 1);
+        $w->write_blocking(0);
+
+        my $sent = 0;
+        $w->write_message($sent++) until $w->pending_output;    # only the last one is queued
+        $r->fill_buffer;                                        # the pipe has room again
+        $w->$method('new');
+
+        my @got;
+        while (my ($type, $data) = $r->get_line_burst_or_data) { push @got => $data }
+        is([@got[-2, -1]], [$sent - 1, 'new'], "$method() keeps the order");
+    }
+};
+
 subtest 'reader() flushes pending output before discarding writer' => sub {
     my $p = Atomic::Pipe->new;
     $p->blocking(0);

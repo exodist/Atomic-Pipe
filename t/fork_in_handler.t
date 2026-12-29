@@ -135,4 +135,42 @@ for my $case ('writes and returns', 'returns') {
     is(\@wrong, [], "the child's message arrived once, no matter before which statement the handler ran");
 }
 
+# The handler runs while flush() sends the last of the older output. The child
+# writes until its own output has to wait, and then closes the pipe.
+{
+    my (@wrong, $finished);
+    for (my $statement = 1; !$finished; $statement++) {
+        my ($r, $w) = Atomic::Pipe->pair(read_blocking => 0, write_blocking => 0);
+        $w->write_message('p' x 2000) until $w->pending_output;
+        1 while $r->fill_buffer;
+        pipe(my $written, my $tell) or die "Could not create a pipe: $!";
+
+        my ($child, $sent);
+        $handler = sub {
+            local $!;    # perl does this for a signal handler
+            $child = fork // die "Could not fork: $!";
+            return sysread($written, $sent, 4) if $child;
+            alarm 20;    # do not hang if close() never ends
+            my $count = 0;
+            do { $w->write_message('c' x 2000); $count++ } until $w->pending_output;
+            syswrite($tell, pack('N', $count));
+            $w->close;
+            POSIX::_exit(0);
+        };
+        $countdown = $statement;
+        $w->flush;
+        ($finished, $countdown) = ($countdown, 0);
+        while ($w->pending_output) { $r->fill_buffer; $w->flush }
+        $w->close;
+        next unless $child;
+
+        $r->read_blocking(1);
+        my $from_child = 0;
+        while (defined(my $msg = $r->read_message)) { $from_child++ if $msg =~ m/c/ }
+        waitpid($child, 0);
+        push @wrong => $statement if $from_child != unpack('N', $sent);
+    }
+    is(\@wrong, [], "all messages of the child arrived, no matter before which statement of flush() the handler ran");
+}
+
 done_testing;

@@ -1384,14 +1384,14 @@ sub read_message {
 
 # Use the optional XS backend when it is installed. This runs after every
 # sub above is compiled, so the pure-Perl versions stay reachable as
-# _pp_<name> for the XS code to call on debug reads.
+# _pp_<name>. The XS code calls them for the rare cases.
 my $BACKEND = 'PP';
 unless (IS_WIN32 || $ENV{ATOMIC_PIPE_NO_XS}) {
     local ($@, $SIG{__DIE__});
     if (eval { require Atomic::Pipe::XS; 1 } && ($Atomic::Pipe::XS::ABI_VERSION // 0) == 3) {
         no strict 'refs';
         no warnings 'redefine';
-        for my $name (qw/write_message write_burst flush read_message get_line_burst_or_data/) {
+        for my $name (qw/write_message write_burst read_message get_line_burst_or_data/) {
             *{"_pp_$name"} = \&{$name};
             *{$name} = \&{"Atomic::Pipe::XS::$name"};
         }
@@ -1790,14 +1790,15 @@ B<NOTES:>
 
 =item 1.
 
-The XS backend replaces C<write_message()>, C<write_burst()>, C<flush()>,
+The XS backend replaces C<write_message()>, C<write_burst()>,
 C<read_message()>, and C<get_line_burst_or_data()>.
 
 =item 2.
 
 While XS is in use, overriding private helpers such as C<_write_burst()> or
-C<_take_part()> in a subclass has no effect, except on
-C<< read_message(debug => 1) >>.
+C<_take_part()> in a subclass has little effect. The XS code uses the
+pure-Perl code only in special cases, such as output that waits for room in a
+full pipe, or C<< read_message(debug => 1) >>.
 
 =back
 
