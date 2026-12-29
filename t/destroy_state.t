@@ -18,7 +18,6 @@ until ($w->pending_output) {
 # Drain so the flush in DESTROY succeeds (successful syswrite resets $! to 0).
 while ($r->fill_buffer) { }
 delete $r->{in_buffer};
-$r->{in_buffer_size} = 0;
 
 $! = ENOENT;
 $@ = "precious";

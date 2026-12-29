@@ -304,17 +304,6 @@ static SV *in_buffer(pTHX_ HV *self) {
     return buf;
 }
 
-static IV in_size(pTHX_ HV *self) {
-    return fetch_iv(aTHX_ self, "in_buffer_size");
-}
-
-/* Drop n bytes off the front of the input buffer. */
-static void consume(pTHX_ HV *self, STRLEN n) {
-    SV *buf = in_buffer(aTHX_ self);
-    if (n) sv_chop(buf, SvPVX(buf) + n);
-    store_iv(aTHX_ self, "in_buffer_size", SvCUR(buf));
-}
-
 typedef struct {
     I32 pid;
     I32 tid;
@@ -348,7 +337,7 @@ static bool has_errors(pTHX_ HV *self) {
  * those that start over or arrive without their first part. A signal handler
  * can run there and read from this object, so the part leaves the buffer
  * first. Returns the finished message (new SV) or NULL. */
-static SV *pp_assemble(pTHX_ HV *self, header_t *h, const char *data, STRLEN total) {
+static SV *pp_assemble(pTHX_ HV *self, header_t *h, SV *buf, const char *data) {
     SV *out = NULL;
     I32 n;
     dSP;
@@ -364,7 +353,7 @@ static SV *pp_assemble(pTHX_ HV *self, header_t *h, const char *data, STRLEN tot
     mPUSHu(h->flags);
     mPUSHs(newSVpvn(data, h->size));
     PUTBACK;
-    consume(aTHX_ self, total);
+    sv_chop(buf, data + h->size);
 
     n = call_method("_assemble", G_ARRAY);
 
@@ -378,10 +367,11 @@ static SV *pp_assemble(pTHX_ HV *self, header_t *h, const char *data, STRLEN tot
     return out;
 }
 
-/* Take one part, which is total bytes long, off the front of the buffer and
- * add its data to the reassembly state, as _assemble does. Returns the
- * finished message (new SV) when this was the last part, else NULL. */
-static SV *assemble(pTHX_ HV *self, header_t *h, const char *data, STRLEN total) {
+/* Take one part, whose data starts after skip bytes, off the front of the
+ * buffer and add the data to the reassembly state, as _assemble does. Returns
+ * the finished message (new SV) when this was the last part, else NULL. */
+static SV *assemble(pTHX_ HV *self, header_t *h, SV *buf, STRLEN skip) {
+    const char *data = SvPVX(buf) + skip;
     HV *state = sub_hash(aTHX_ self, "state");
     SV *bufs_sv = fetch(aTHX_ state, "buffers");
     HV *buffers = (bufs_sv && SvROK(bufs_sv)) ? (HV *)SvRV(bufs_sv) : NULL;
@@ -394,7 +384,7 @@ static SV *assemble(pTHX_ HV *self, header_t *h, const char *data, STRLEN total)
 
     if (h->id == 0 && !cont && !(buffers && HvUSEDKEYS(buffers))) {
         acc = newSVpvn(data, h->size);
-        consume(aTHX_ self, total);
+        sv_chop(buf, data + h->size);
         return acc;
     }
 
@@ -404,7 +394,7 @@ static SV *assemble(pTHX_ HV *self, header_t *h, const char *data, STRLEN total)
      * pending, or more of a message whose first part never came. */
     if (cont != (buffers && hv_exists(buffers, tag, tlen))
         || (orphans && SvROK(orphans) && hv_exists((HV *)SvRV(orphans), tag, tlen)))
-        return pp_assemble(aTHX_ self, h, data, total);
+        return pp_assemble(aTHX_ self, h, buf, data);
 
     if (!buffers) buffers = sub_hash(aTHX_ state, "buffers");
     {
@@ -417,14 +407,14 @@ static SV *assemble(pTHX_ HV *self, header_t *h, const char *data, STRLEN total)
      * reported by the pure-Perl code. */
     if (cont) {
         SV **last = av_fetch(parts, av_len(parts), 0);
-        if (!last || SvUV(*last) != (UV)h->id + 1) return pp_assemble(aTHX_ self, h, data, total);
+        if (!last || SvUV(*last) != (UV)h->id + 1) return pp_assemble(aTHX_ self, h, buf, data);
     }
     av_push(parts, newSVuv(h->id));
 
     acc = *hv_fetch(buffers, tag, tlen, 1);
     if (!SvOK(acc)) sv_setpvs(acc, "");
     sv_catpvn(acc, data, h->size);
-    consume(aTHX_ self, total);
+    sv_chop(buf, data + h->size);
 
     if (h->id != 0) return NULL;
 
@@ -460,7 +450,7 @@ static int take_message_part(pTHX_ HV *self, SV **msg, U32 *flags) {
         if (!fill_buffer(aTHX_ self)) return PART_NEED_DATA;
     }
 
-    *msg = assemble(aTHX_ self, &h, SvPVX(buf) + PSIZE, PSIZE + h.size);
+    *msg = assemble(aTHX_ self, &h, buf, PSIZE);
 
     if (!*msg) return PART_PARTIAL;
     *flags = h.flags;
@@ -512,11 +502,9 @@ static bool frame_ok(const char *pv, char type) {
  * starts with FRAME_START. At EOF this never returns TAKE_NEED: a frame cut
  * short returns TAKE_DELEGATE for the pure-Perl reader to report, and a
  * FRAME_START that does not start a frame is line data. */
-static int take_frame(pTHX_ HV *self, SV *lines, mixed_result_t *res) {
-    SV *buf = in_buffer(aTHX_ self);
+static int take_frame(pTHX_ HV *self, SV *buf, bool eof, SV *lines, mixed_result_t *res) {
     const char *pv = SvPVX(buf);
     STRLEN have = SvCUR(buf);
-    bool eof = truthy(aTHX_ self, "eof");
     char type = have > 1 ? pv[1] : 0;
     STRLEN head = type == FRAME_BURST ? BURST_HEAD : type == FRAME_MESSAGE ? MESSAGE_HEAD : 0;
 
@@ -532,7 +520,7 @@ static int take_frame(pTHX_ HV *self, SV *lines, mixed_result_t *res) {
         if (have >= BURST_HEAD + size) {
             res->type  = "burst";
             res->value = sv_2mortal(newSVpvn(pv + BURST_HEAD, size));
-            consume(aTHX_ self, BURST_HEAD + size);
+            sv_chop(buf, pv + BURST_HEAD + size);
             return TAKE_ITEM;
         }
         return eof ? TAKE_DELEGATE : TAKE_NEED;
@@ -542,7 +530,7 @@ static int take_frame(pTHX_ HV *self, SV *lines, mixed_result_t *res) {
         header_t h;
         parse_header(pv + 2, &h);
         if (have >= MESSAGE_HEAD + h.size) {
-            SV *msg = assemble(aTHX_ self, &h, pv + MESSAGE_HEAD, MESSAGE_HEAD + h.size);
+            SV *msg = assemble(aTHX_ self, &h, buf, MESSAGE_HEAD);
             if (!msg) return TAKE_PROGRESS;
             mixed_message(aTHX_ sv_2mortal(msg), h.flags, res);
             return TAKE_ITEM;
@@ -553,43 +541,37 @@ static int take_frame(pTHX_ HV *self, SV *lines, mixed_result_t *res) {
     /* Not a frame, or the type byte has not arrived yet. */
     if (have < 2 && !eof) return TAKE_NEED;
     sv_catpvn(lines, pv, 1);
-    consume(aTHX_ self, 1);
+    sv_chop(buf, pv + 1);
     return TAKE_PROGRESS;
 }
 
 /* One get_line_burst_or_data() step. Returns TRUE when there is an error to
  * report, which the pure-Perl reader does from the same state. */
 static bool mixed_step(pTHX_ HV *self, bool peek_line, bool no_read, mixed_result_t *res) {
-    SV *mb_sv = fetch_lv(aTHX_ self, "mixed_buffer");
-    SV *lines;
+    SV *lines = fetch_lv(aTHX_ self, "lines");
     IV nread = 0;
 
-    if (!SvROK(mb_sv)) {
-        HV *hv = newHV();
-        (void)hv_stores(hv, "lines", newSVpvs(""));
-        sv_setsv(mb_sv, sv_2mortal(newRV_noinc((SV *)hv)));
-    }
-    lines = fetch_lv(aTHX_ (HV *)SvRV(mb_sv), "lines");
     if (!SvOK(lines)) sv_setpvs(lines, "");
 
     for (;;) {
-        IV have, limit;
+        SV *buf;
+        STRLEN have;
+        IV limit;
         bool eof;
 
         if (has_errors(aTHX_ self)) return TRUE;
-        have = in_size(aTHX_ self);
 
         /* Everything before the next frame is line data. */
-        if (have) {
-            SV *buf = in_buffer(aTHX_ self);
+        buf = in_buffer(aTHX_ self);
+        if (SvCUR(buf)) {
             const char *at = (const char *)memchr(SvPVX(buf), FRAME_START, SvCUR(buf));
             STRLEN n = at ? (STRLEN)(at - SvPVX(buf)) : SvCUR(buf);
             if (n) {
                 sv_catpvn(lines, SvPVX(buf), n);
-                consume(aTHX_ self, n);
-                have = in_size(aTHX_ self);
+                sv_chop(buf, SvPVX(buf) + n);
             }
         }
+        have = SvCUR(buf);
         eof = truthy(aTHX_ self, "eof");
 
         if (SvCUR(lines)) {
@@ -622,7 +604,7 @@ static bool mixed_step(pTHX_ HV *self, bool peek_line, bool no_read, mixed_resul
         }
 
         if (have) {
-            int got = take_frame(aTHX_ self, lines, res);
+            int got = take_frame(aTHX_ self, buf, eof, lines, res);
             if (got == TAKE_ITEM) return FALSE;
             if (got == TAKE_DELEGATE) return TRUE;
             if (got == TAKE_PROGRESS) continue;
@@ -640,7 +622,7 @@ static bool mixed_step(pTHX_ HV *self, bool peek_line, bool no_read, mixed_resul
 
         /* At EOF, take_frame and the line code above always make progress. */
         eof = truthy(aTHX_ self, "eof");
-        if (eof && (in_size(aTHX_ self) || SvCUR(lines))) continue;
+        if (eof && (SvCUR(in_buffer(aTHX_ self)) || SvCUR(lines))) continue;
 
         /* Messages still being assembled at EOF will never finish. */
         if (eof) {

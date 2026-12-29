@@ -85,11 +85,10 @@ use constant STATE          => 'state';
 use constant OUT_BUFFER     => 'out_buffer';
 use constant OUT_OWNER      => 'out_owner';
 use constant IN_BUFFER      => 'in_buffer';
-use constant IN_BUFFER_SIZE => 'in_buffer_size';
 use constant READ_BLOCKING  => 'read_blocking';
 use constant WRITE_BLOCKING => 'write_blocking';
 use constant MIXED_DATA_MODE => 'mixed_data_mode';
-use constant MIXED_BUFFER   => 'mixed_buffer';
+use constant LINES          => 'lines';
 use constant SEARCHED       => 'searched';
 use constant INVALID_STATE  => 'invalid_state';
 use constant HIT_EPIPE      => 'hit_epipe';
@@ -266,7 +265,9 @@ sub fill_buffer {
 
     return 0 if $self->{+EOF};
 
-    $self->{+IN_BUFFER_SIZE} //= 0;
+    # Nothing may delete the buffer, because a signal handler that reads can run
+    # in the middle of a statement that uses it.
+    $self->{+IN_BUFFER} //= '';
 
     my $to_read = $self->{+READ_SIZE} || DEFAULT_READ_SIZE;
 
@@ -319,10 +320,9 @@ sub fill_buffer {
 
     while (1) {
         # A signal handler can die between two statements or at a logical
-        # operator. So one statement without such an operator does a read and
-        # everything it changes, here and where data leaves the buffer.
-        no warnings 'uninitialized';    # sysread returns undef on an error
-        $self->{+IN_BUFFER_SIZE} += my $got = sysread($rh, $self->{+IN_BUFFER}, $to_read, $self->{+IN_BUFFER_SIZE});
+        # operator. So one statement without such an operator takes data from
+        # the pipe or a buffer and stores it, here and in the methods below.
+        my $got = sysread($rh, $self->{+IN_BUFFER}, $to_read, length($self->{+IN_BUFFER}));
         unless(defined $got) {
             return 0 if $NONBLOCK_ERRNO{0 + $!};    # Non-blocking, nothing to read
             next if $RETRY_ERRNO{0 + $!};           # A signal interrupted the read
@@ -357,15 +357,12 @@ sub eof {
 sub _buffered {
     my $self = shift;
 
-    return 1 if $self->{+IN_BUFFER_SIZE};
+    return 1 if length($self->{+IN_BUFFER}) || length($self->{+LINES});
 
     if (my $state = $self->{+STATE}) {
         return 1 if $state->{errors};
         return 1 if $state->{buffers} && %{$state->{buffers}};
     }
-
-    my $buffer = $self->{+MIXED_BUFFER};
-    return 1 if $buffer && length($buffer->{lines});
 
     return 0;
 }
@@ -554,8 +551,8 @@ sub get_line_burst_or_data {
     $self->{+RH} // croak "Not a read handle";
     croak "Not in mixed_data_mode, use read_message() instead" unless $self->{+MIXED_DATA_MODE};
 
-    my $buffer = $self->{+MIXED_BUFFER} //= {lines => ''};
-    my $read   = 0;
+    $self->{+LINES} //= '';
+    my $read = 0;
 
     while (1) {
         # An error is queued as soon as its frame is taken, so it is next in
@@ -563,43 +560,43 @@ sub get_line_burst_or_data {
         # frame cut off at EOF, which came first.
         return (error => $self->_next_error)
             if $self->{+STATE} && $self->{+STATE}->{errors}
-            && !($self->{+EOF} && !$self->{+IN_BUFFER_SIZE} && length($buffer->{lines}));
+            && !($self->{+EOF} && !length($self->{+IN_BUFFER}) && length($self->{+LINES}));
 
         # Everything before the next frame is line data.
-        if ($self->{+IN_BUFFER_SIZE}) {
+        if (my $size = length($self->{+IN_BUFFER})) {
             my $at = index($self->{+IN_BUFFER}, FRAME_START);
-            $at = $self->{+IN_BUFFER_SIZE} if $at < 0;
-            $buffer->{lines} .= substr($self->{+IN_BUFFER}, 0, $at, ''), $self->{+IN_BUFFER_SIZE} -= $at if $at;
+            $at = $size if $at < 0;
+            $self->{+LINES} .= substr($self->{+IN_BUFFER}, 0, $at, '') if $at;
         }
 
-        if (length($buffer->{lines})) {
+        if (length($self->{+LINES})) {
             # A line ends at \n, \r\n, or a lone \r. index and 4-arg substr
             # keep this linear: split or a regex match would copy the rest of
             # the buffer for every line. An unfinished line can be long, so
             # start where the last search ended. The object holds that position,
             # because a signal handler can read from it during fill_buffer().
             my $from = delete($self->{+SEARCHED}) // 0;
-            my $nl   = index($buffer->{lines}, "\n", $from);
-            my $cr   = index($nl < 0 ? $buffer->{lines} : substr($buffer->{lines}, 0, $nl), "\r", $from);
+            my $nl   = index($self->{+LINES}, "\n", $from);
+            my $cr   = index($nl < 0 ? $self->{+LINES} : substr($self->{+LINES}, 0, $nl), "\r", $from);
             my $end  = ($cr >= 0 && $cr != $nl - 1) ? $cr + 1 : $nl + 1;
 
             # A lone \r at the very end may be the first half of a \r\n split
             # across reads, so wait for the next byte. Do not wait when a frame
             # already follows it or no more data is coming.
             $end = 0
-                if $cr + 1 == $end && $end == length($buffer->{lines})
-                && !$self->{+IN_BUFFER_SIZE} && !$self->{+EOF};
+                if $cr + 1 == $end && $end == length($self->{+LINES})
+                && !length($self->{+IN_BUFFER}) && !$self->{+EOF};
 
-            return (line => substr($buffer->{lines}, 0, $end, '')) if $end;
+            return (line => substr($self->{+LINES}, 0, $end, '')) if $end;
 
-            return (line => substr($buffer->{lines}, 0, length($buffer->{lines}), ''))
-                if $self->{+EOF} && !$self->{+IN_BUFFER_SIZE};
+            return (line => substr($self->{+LINES}, 0, length($self->{+LINES}), ''))
+                if $self->{+EOF} && !length($self->{+IN_BUFFER});
 
-            $self->{+SEARCHED} = $cr < 0 ? length($buffer->{lines}) : $cr;
+            $self->{+SEARCHED} = $cr < 0 ? length($self->{+LINES}) : $cr;
         }
 
-        if ($self->{+IN_BUFFER_SIZE}) {
-            my ($type, $data) = $self->_take_frame($buffer);
+        if (length($self->{+IN_BUFFER})) {
+            my ($type, $data) = $self->_take_frame;
             return ($type, $data) if defined $data;
             next if $type;
         }
@@ -616,10 +613,10 @@ sub get_line_burst_or_data {
         next if $self->{+STATE} && $self->{+STATE}->{errors};    # a timeout
 
         # At EOF, _take_frame and the line code above always make progress.
-        next if $self->{+EOF} && ($self->{+IN_BUFFER_SIZE} || length($buffer->{lines}));
+        next if $self->{+EOF} && (length($self->{+IN_BUFFER}) || length($self->{+LINES}));
         next if $self->{+EOF} && $self->_report_eof;
 
-        return (peek => $buffer->{lines}) if $params{peek_line} && length($buffer->{lines});
+        return (peek => $self->{+LINES}) if $params{peek_line} && length($self->{+LINES});
         return;
     }
 }
@@ -631,9 +628,9 @@ sub get_line_burst_or_data {
 # as an error. A FRAME_START that starts no frame, or whose header fails
 # _frame_ok(), is line data.
 sub _take_frame {
-    my ($self, $buffer) = @_;
+    my $self = shift;
 
-    my $have = $self->{+IN_BUFFER_SIZE};
+    my $have = length($self->{+IN_BUFFER});
     my $type = $have > 1 ? substr($self->{+IN_BUFFER}, 1, 1) : '';
     my $head = $type eq FRAME_BURST ? BURST_HEAD : $type eq FRAME_MESSAGE ? MESSAGE_HEAD : 0;
 
@@ -645,13 +642,10 @@ sub _take_frame {
     }
 
     if ($type eq FRAME_BURST) {
-        my $size = unpack('x2 n', $self->{+IN_BUFFER});
-        if ($have >= BURST_HEAD + $size) {
-            my $frame = substr($self->{+IN_BUFFER}, 0, BURST_HEAD + $size, ''), $self->{+IN_BUFFER_SIZE} -= BURST_HEAD + $size;
-            return (burst => substr($frame, BURST_HEAD));
-        }
+        my $size = BURST_HEAD + unpack('x2 n', $self->{+IN_BUFFER});
+        return (burst => substr(substr($self->{+IN_BUFFER}, 0, $size, ''), BURST_HEAD)) if $have >= $size;
         return 0 unless $self->{+EOF};
-        my $bytes = $self->_take_rest;
+        my $bytes = substr($self->{+IN_BUFFER}, 0, $have, '');
         $self->_queue_error(reason => 'the pipe closed partway through a burst', partial => substr($bytes, BURST_HEAD));
         return 1;
     }
@@ -671,7 +665,7 @@ sub _take_frame {
 
     # Not a frame, or the type byte has not arrived yet.
     return 0 unless length($type) || $self->{+EOF};
-    $buffer->{lines} .= substr($self->{+IN_BUFFER}, 0, 1, ''), $self->{+IN_BUFFER_SIZE}--;
+    $self->{+LINES} .= substr($self->{+IN_BUFFER}, 0, 1, '');
     return 1;
 }
 
@@ -1173,7 +1167,7 @@ sub write_message {
 sub _take_part {
     my ($self, $lead, $skip) = @_;
 
-    my $have = $self->{+IN_BUFFER_SIZE} or return;
+    my $have = length($self->{+IN_BUFFER}) or return;
     return if $have < $skip;
 
     my ($pid, $tid, $id, $size) = $lead
@@ -1190,10 +1184,7 @@ sub _take_part {
     my $total = $skip + $size;
     return if $have < $total;
 
-    my $data = substr($self->{+IN_BUFFER}, $skip, $size);
-    substr($self->{+IN_BUFFER}, 0, $total, ''), $self->{+IN_BUFFER_SIZE} = $have - $total;
-
-    return ($pid, $tid, $id, $flags, $data);
+    return ($pid, $tid, $id, $flags, substr(substr($self->{+IN_BUFFER}, 0, $total, ''), $skip));
 }
 
 # Add one part to the reassembly state. Returns ($message, $flags, $parts)
@@ -1280,19 +1271,13 @@ sub _lose_partial {
     );
 }
 
-# Remove and return everything in the input buffer.
-sub _take_rest {
-    my $self = shift;
-    return (substr($self->{+IN_BUFFER}, 0, $self->{+IN_BUFFER_SIZE}, ''), $self->{+IN_BUFFER_SIZE} = 0)[0];
-}
-
 # At EOF the rest of the buffer is a message part that was cut short. $lead
 # is the number of frame bytes before its header, and $skip the number before
 # its payload.
 sub _truncated {
     my ($self, $lead, $skip) = @_;
 
-    my $bytes  = $self->_take_rest;
+    my $bytes  = substr($self->{+IN_BUFFER}, 0, length($self->{+IN_BUFFER}), '');
     my $reason = 'the pipe closed partway through a message part';
 
     return $self->_queue_error(reason => $reason, partial => substr($bytes, $lead))
@@ -1366,7 +1351,7 @@ sub read_message {
             # still being assembled will never finish. Report them rather than
             # look like a clean EOF.
             return unless $self->{+EOF};
-            $self->_truncated(0, $psize) if $self->{+IN_BUFFER_SIZE};
+            $self->_truncated(0, $psize) if length($self->{+IN_BUFFER});
             next if $self->_report_eof;
             return;
         }

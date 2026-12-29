@@ -25,7 +25,6 @@ subtest 'close() flushes pending output' => sub {
     my $consume = sub {
         while ($r->fill_buffer) { }
         my $buff = delete $r->{in_buffer};
-        $r->{in_buffer_size} = 0;
         $seen{$1}++ while defined($buff) && $buff =~ /(\d{6})\n/g;
     };
     $consume->();
@@ -101,7 +100,6 @@ subtest 'reader() flushes pending output before discarding writer' => sub {
     my $bytes = 0;
     while ($p->fill_buffer) { }
     $bytes += length(delete $p->{in_buffer} // '');
-    $p->{in_buffer_size} = 0;
 
     $p->reader;
     ok(!$p->pending_output, "no pending output after reader()");
@@ -109,7 +107,6 @@ subtest 'reader() flushes pending output before discarding writer' => sub {
 
     while ($p->fill_buffer) { }
     $bytes += length(delete $p->{in_buffer} // '');
-    $p->{in_buffer_size} = 0;
 
     is($bytes, $n * 7, "all written bytes were received");
 };

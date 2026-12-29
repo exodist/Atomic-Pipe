@@ -9,7 +9,7 @@
     - write_message() and write_burst() ignore extra arguments, and write_burst() without data dies with its own error text. Both died with a "Usage:" line.
     - Writing after close() dies with a text that says that the pipe is closed, and the errors about mixed data mode name the method to use instead.
     - A long line that arrives in many pieces, or that holds many \x0E bytes, is read much faster. Before, the reader searched the whole line for a line end again each time.
-    - Reading lines, bursts and messages in mixed data mode takes about 10% less CPU time.
+    - Reading bursts and short messages in mixed data mode takes about 25% less CPU time, and reading lines about 10%.
     - Support the no_read option of get_line_burst_or_data().
     - Writing short messages and bursts takes 5% to 10% less CPU time. Output that a non-blocking writer queues while the pipe is full takes more.
 
