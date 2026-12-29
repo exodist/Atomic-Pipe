@@ -1941,14 +1941,17 @@ C<from_fh()>.
 
 =item $parts = $w->write_message($msg)
 
-Sends C<$msg> as one or more atomic parts and returns the number of parts. An
-empty string is sent as one part. It croaks before queueing anything if
-C<$msg> is undefined, if this object has no write handle, if the handle was
-closed, or if the pipe is disconnected.
+Sends C<$msg>, a string of any length. An empty string is a valid message. To
+send a data structure, serialize it first, for example with L<JSON::PP>.
+Returns the number of atomic parts that the message was split into, which is
+always 1 or more.
 
-On a non-blocking writer some parts may still be queued when this returns.
-Call C<flush()> to send them, or call C<pending_output()> to see whether any
-are left.
+A non-blocking writer can return before everything is sent. Later writes and
+C<flush()> send the rest, and C<pending_output()> tells you whether anything
+is left.
+
+Croaks if C<$msg> is undefined, if this object has no open write handle, or if
+the reader is gone (see the notes).
 
 B<NOTES:>
 
@@ -1956,14 +1959,16 @@ B<NOTES:>
 
 =item 1.
 
-If the reader is gone, the write raises C<SIGPIPE>, which kills the process
-by default.
+If the reader is gone, sending raises C<SIGPIPE>, which kills the process by
+default. Sending includes C<flush()>, C<close()>, and destroying a writer that
+still has queued output.
 
 =item 2.
 
-If C<SIGPIPE> is ignored (C<< $SIG{PIPE} = 'IGNORE' >>), the write croaks
-with C<"Disconnected pipe">. Every later C<write_message()> and non-empty
-C<write_burst()> on this object croaks the same way.
+To get an error instead, set C<< $SIG{PIPE} = 'IGNORE' >>. The call then croaks
+with C<"Disconnected pipe">, and so does every later C<write_message()> and
+C<write_burst()> on this object. When a writer is destroyed, you get a warning
+instead of an error.
 
 =back
 
@@ -2042,9 +2047,12 @@ with C<"Could not read from the pipe: ...">.
 
 =item $p->blocking($bool)
 
-Returns the blocking value last set, or 1 if it was never set. When given a
-value, it sets the blocking mode first. It works on readers and writers. A
-pipe blocks until you turn blocking off.
+Returns 1 if the object waits when it reads or writes, and 0 if it does not. A
+blocking reader waits for data. A blocking writer waits until the pipe has
+room. When given a value, this sets the mode first. The default is 1, except
+for a reader in mixed data mode, where it is 0.
+
+If a signal handler returns, the wait goes on (see L</"SIGNAL HANDLERS">).
 
 A non-blocking writer sends what the pipe takes and queues the rest. Later
 writes and C<flush()> send what is queued. Destroying the writer blocks until
@@ -2056,8 +2064,9 @@ B<NOTES:>
 
 =item 1.
 
-On an object with both handles, setting the blocking mode changes both
-ends. If the read and write ends differ, the getter returns undef.
+On an object with both handles, setting the blocking mode changes both ends.
+To change one end, call C<read_blocking()> or C<write_blocking()>. If the two
+ends differ, C<blocking()> returns undef.
 
 =item 2.
 
@@ -2072,23 +2081,21 @@ The original process or thread sends it.
 
 =item $r->read_blocking($bool)
 
-Returns 1 if the reader blocks and 0 if it does not. Blocking is the default.
-When given a value, it sets the mode first, treating any true value as 1. Croaks with C<"Not a reader"> if the object is only a
-writer.
+Returns 1 if reading waits for data, and 0 if it does not. When given a value,
+it sets the mode first. The default is 1, or 0 in mixed data mode. Croaks with
+C<"Not a reader"> if the object is only a writer.
 
 =item $bool = $w->write_blocking
 
 =item $w->write_blocking($bool)
 
-Returns 1 if the writer blocks and 0 if it does not. Blocking is the default.
-When given a value, it sets the mode first, treating any true value as 1. Croaks with C<"Not a writer"> if the object is only a
-reader.
+Returns 1 if writing waits until the pipe has room, and 0 if it queues what
+does not fit. When given a value, it sets the mode first. The default is 1.
+Croaks with C<"Not a writer"> if the object is only a reader.
 
 =item $bool = $p->pending_output
 
-Returns 1 if output is queued and not yet written, and 0 otherwise. In a
-forked child or new thread this counts the inherited queue until the child's
-first write or C<flush()> drops it.
+Returns 1 if output is queued and not yet sent, and 0 otherwise.
 
 =item $w->flush()
 
@@ -2122,8 +2129,11 @@ invalid state.
 
 Closes this end of the pipe, or both ends if the object has not been split.
 Before closing the write handle, it sends any output queued by non-blocking
-writes and blocks until that is sent. It skips that step if the pipe already
-hit C<EPIPE> or is in an invalid state.
+writes and blocks until that is sent.
+
+If the reader is gone, sending that output fails (see C<write_message()>). The
+handles are closed even if C<close()> croaks. If an earlier write has already
+failed, C<close()> sends nothing and does not croak.
 
 =item $undef_or_bytes = $p->fits_in_burst($data)
 
@@ -2134,13 +2144,17 @@ so test the result with C<defined()>.
 
 =item $undef_or_true = $w->write_burst($data)
 
-Sends C<$data> in one atomic write and returns 1, even if a non-blocking
-writer only queued it. If C<$data> does not fit (see C<fits_in_burst()>), it
-sends nothing and returns undef.
+Sends a short string in one atomic write. Use it on a plain pipe if the reader
+is not Atomic::Pipe, or in mixed data mode, where C<get_line_burst_or_data()>
+returns the string with the type C<'burst'>.
 
-Use bursts when several writers send short messages, each small enough for
-one atomic write, and the reader is not Atomic::Pipe. Mixed data mode uses
-bursts too.
+Returns 1, even if a non-blocking writer only queued the data. If C<$data> is
+too long for one atomic write, it sends nothing and returns undef. The limit
+is C<PIPE_BUF> bytes on a plain pipe. In mixed data mode it is C<PIPE_BUF - 8>
+bytes, and never more than 65535.
+
+Croaks if C<$data> is undefined, if this object has no open write handle, or
+if the reader is gone (see C<write_message()>).
 
 B<NOTES:>
 
@@ -2153,27 +2167,8 @@ C<read_message()> on a plain pipe that carries bursts.
 
 =item 2.
 
-On a plain pipe, writing an empty string sends nothing.
-
-=item 3.
-
-In mixed data mode a burst is sent as a frame. On the reader,
-C<get_line_burst_or_data()> returns it with the type C<'burst'>.
-
-=item 4.
-
-A plain burst holds at most C<PIPE_BUF> bytes. A mixed data mode burst holds
-at most C<PIPE_BUF - 8> bytes, and never more than 65535.
-
-=item 5.
-
-Bursts carry no UTF-8 flag. The reader gets the stored bytes, which are UTF-8
-if the string was stored as UTF-8 and one byte per character otherwise.
-
-=item 6.
-
-Decode bursts on the reading side. If the reader expects UTF-8, call
-C<utf8::upgrade()> on the string before C<write_burst()>.
+The reader gets bytes. If C<$data> is text, encode it first, for example with
+C<encode_utf8()> from L<Encode>, and decode it on the reader.
 
 =back
 
