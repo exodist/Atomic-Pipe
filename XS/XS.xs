@@ -756,30 +756,28 @@ static bool mixed_step(pTHX_ HV *self, bool peek_line, mixed_result_t *res) {
         if (SvCUR(lines)) {
             STRLEN len;
             const char *pv = SvPVbyte(lines, len);
-            STRLEN i;
+            /* An unfinished line can be long, so start where the last search
+             * ended. The object holds that position, because a signal handler
+             * can read from it during fill_buffer(). */
+            SV *searched = fetch_lv(aTHX_ self, "searched");
+            STRLEN i   = SvIOK(searched) ? (STRLEN)SvIVX(searched) : 0;
+            STRLEN end = eof && !have ? len : 0;    /* at EOF, the rest is a line */
 
-            for (i = 0; i < len; i++) {
-                if (pv[i] == '\n' || pv[i] == '\r') break;
-            }
+            while (i < len && pv[i] != '\n' && pv[i] != '\r') i++;
 
             /* A lone \r at the very end may be the first half of a \r\n split
              * across reads, so wait for the next byte. Not when a frame
              * already follows it, or no more data is coming. */
-            if (i + 1 == len && pv[i] == '\r' && !have && !eof) i = len;
-
-            if (i < len) {
-                /* A \r takes a following \n with it. */
-                STRLEN tl = (pv[i] == '\r' && i + 1 < len && pv[i + 1] == '\n') ? 2 : 1;
-                res->type  = "line";
-                res->value = sv_2mortal(newSVpvn(pv, i + tl));
-                sv_chop(lines, SvPVX(lines) + i + tl);
-                return FALSE;
+            if (i < len && (pv[i] == '\n' || i + 1 < len || have || eof)) {
+                end = i + 1;
+                if (pv[i] == '\r' && end < len && pv[end] == '\n') end++;
             }
 
-            if (eof && !have) {
+            sv_setiv(searched, end ? 0 : (IV)i);
+            if (end) {
                 res->type  = "line";
-                res->value = sv_2mortal(newSVsv(lines));
-                sv_setpvs(lines, "");
+                res->value = sv_2mortal(newSVpvn(pv, end));
+                sv_chop(lines, SvPVX(lines) + end);
                 return FALSE;
             }
         }

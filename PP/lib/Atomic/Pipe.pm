@@ -115,6 +115,7 @@ use constant READ_BLOCKING  => 'read_blocking';
 use constant WRITE_BLOCKING => 'write_blocking';
 use constant MIXED_DATA_MODE => 'mixed_data_mode';
 use constant MIXED_BUFFER   => 'mixed_buffer';
+use constant SEARCHED       => 'searched';
 use constant INVALID_STATE  => 'invalid_state';
 use constant HIT_EPIPE      => 'hit_epipe';
 use constant USE_IO_SELECT  => 'use_io_select';
@@ -587,11 +588,9 @@ sub get_line_burst_or_data {
         # An error is queued as soon as its frame is taken, so it is next in
         # the stream. The one exception is unfinished line text before a
         # frame cut off at EOF, which came first.
-        if ($self->{+STATE} && $self->{+STATE}->{errors}) {
-            return (line => substr($buffer->{lines}, 0, length($buffer->{lines}), ''))
-                if $self->{+EOF} && !$self->{+IN_BUFFER_SIZE} && length($buffer->{lines});
-            return (error => $self->_next_error);
-        }
+        return (error => $self->_next_error)
+            if $self->{+STATE} && $self->{+STATE}->{errors}
+            && !($self->{+EOF} && !$self->{+IN_BUFFER_SIZE} && length($buffer->{lines}));
 
         # Everything before the next frame is line data.
         if ($self->{+IN_BUFFER_SIZE}) {
@@ -603,10 +602,13 @@ sub get_line_burst_or_data {
         if (length($buffer->{lines})) {
             # A line ends at \n, \r\n, or a lone \r. index and 4-arg substr
             # keep this linear: split or a regex match would copy the rest of
-            # the buffer for every line.
-            my $nl  = index($buffer->{lines}, "\n");
-            my $cr  = index($nl < 0 ? $buffer->{lines} : substr($buffer->{lines}, 0, $nl), "\r");
-            my $end = ($cr >= 0 && $cr != $nl - 1) ? $cr + 1 : $nl + 1;
+            # the buffer for every line. An unfinished line can be long, so
+            # start where the last search ended. The object holds that position,
+            # because a signal handler can read from it during fill_buffer().
+            my $from = delete($self->{+SEARCHED}) // 0;
+            my $nl   = index($buffer->{lines}, "\n", $from);
+            my $cr   = index($nl < 0 ? $buffer->{lines} : substr($buffer->{lines}, 0, $nl), "\r", $from);
+            my $end  = ($cr >= 0 && $cr != $nl - 1) ? $cr + 1 : $nl + 1;
 
             # A lone \r at the very end may be the first half of a \r\n split
             # across reads, so wait for the next byte. Do not wait when a frame
@@ -619,6 +621,8 @@ sub get_line_burst_or_data {
 
             return (line => substr($buffer->{lines}, 0, length($buffer->{lines}), ''))
                 if $self->{+EOF} && !$self->{+IN_BUFFER_SIZE};
+
+            $self->{+SEARCHED} = $cr < 0 ? length($buffer->{lines}) : $cr;
         }
 
         if ($self->{+IN_BUFFER_SIZE}) {

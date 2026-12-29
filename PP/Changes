@@ -16,6 +16,7 @@
     - New: close(discard => 1) drops queued output instead of waiting until the reader makes room for it.
     - close() no longer dies with an internal perl error if a signal handler closes the pipe while close() is sending queued output.
     - If from_fd('<&=', $fd) or from_fd('>&=', $fd) dies because $fd is not a pipe, $fd now stays open.
+    - A long line that arrives in many pieces, or that holds many \x0E bytes, is read faster. Before, the reader searched the whole line for a line end again each time.
 
 0.037     2026-12-27 17:31:54-08:00 America/Los_Angeles
 
