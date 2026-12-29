@@ -247,64 +247,46 @@ static int tid(pTHX) {
 #define FRAME_FULL        0
 #define FRAME_WRITTEN     1
 
-/* Write one frame with a single write(2).
- * Signal handlers only run when dispatch is set: one that dies must not
- * abandon parts that are not queued yet, so callers holding unqueued parts
- * get FRAME_INTERRUPTED instead. Callers that take the frame from the head of
- * a queue pass that queue, and write_frame() removes the frame from it before
- * croaking on a partial write. */
-static int write_frame(pTHX_ HV *self, int fd, const char *frame, STRLEN size, bool dispatch, AV *queue) {
+/* Write one frame with a single write(2). A signal handler that dies must not
+ * abandon parts that are not queued yet, so handlers do not run here. The
+ * caller gets FRAME_INTERRUPTED instead. A caller that takes the frame from
+ * the head of a queue passes that queue, and write_frame() removes the frame
+ * from it before croaking on a partial write. */
+static int write_frame(pTHX_ HV *self, int fd, const char *frame, STRLEN size, AV *queue) {
+    ssize_t wrote;
+
     if (truthy(aTHX_ self, "hit_epipe")) croak("Disconnected pipe");
 
-    for (;;) {
-        ssize_t wrote;
-
-        /* A signal may be pending, from an earlier interrupted write or one
-         * that arrived between writes. Run it now, or hand back so the caller
-         * queues its parts first, so it does not wait behind a write that may
-         * block. A signal landing between this check and write(2) still
-         * waits, as in the pure-Perl writer. */
-        if (dispatch) {
-            PERL_ASYNC_CHECK();
-        }
-        else if (PL_sig_pending) {
-            return FRAME_INTERRUPTED;
-        }
-
 #ifdef __GNU__
-        /* Hurd's blocking pipe writes are not atomic once the pipe is nearly
-         * full, but a non-blocking send() is. A named FIFO is not a socket,
-         * so it gets a plain write. */
-        wrote = send(fd, frame, size, MSG_DONTWAIT);
-        if (wrote < 0 && errno == ENOTSOCK) wrote = write(fd, frame, size);
+    /* Hurd's blocking pipe writes are not atomic once the pipe is nearly
+     * full, but a non-blocking send() is. A named FIFO is not a socket,
+     * so it gets a plain write. */
+    wrote = send(fd, frame, size, MSG_DONTWAIT);
+    if (wrote < 0 && errno == ENOTSOCK) wrote = write(fd, frame, size);
 #else
-        wrote = write(fd, frame, size);
+    wrote = write(fd, frame, size);
 #endif
 
-        if (wrote < 0) {
-            if (errno == EPIPE) {
-                store_iv(aTHX_ self, "hit_epipe", 1);
-                (void)hv_delete(self, "out_buffer", 10, G_DISCARD);
-                croak("Disconnected pipe");
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return FRAME_FULL;
-            if (errno == EINTR) {
-                if (!dispatch) return FRAME_INTERRUPTED;
-                PERL_ASYNC_CHECK();
-                continue;
-            }
-            SETERRNO(errno, 0);
-            throw_invalid(aTHX_ self, form("syswrite failed: %s", Strerror(errno)));
+    if (wrote < 0) {
+        if (errno == EPIPE) {
+            store_iv(aTHX_ self, "hit_epipe", 1);
+            (void)hv_delete(self, "out_buffer", 10, G_DISCARD);
+            croak("Disconnected pipe");
         }
-
-        /* If nothing was written, the pipe has no room yet. If only part of the
-         * frame was written, the reader is misaligned for good, and sending
-         * the frame again would only add more bytes the reader cannot use. */
-        if (wrote == 0) return FRAME_FULL;
-        if ((STRLEN)wrote == size) return FRAME_WRITTEN;
-        if (queue) SvREFCNT_dec(av_shift(queue));
-        throw_invalid(aTHX_ self, form("partial write: %ld of %ld bytes", (long)wrote, (long)size));
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return FRAME_FULL;
+        if (errno == EINTR) return FRAME_INTERRUPTED;
+        SETERRNO(errno, 0);
+        throw_invalid(aTHX_ self, form("syswrite failed: %s", Strerror(errno)));
     }
+
+    /* If nothing was written, the pipe has no room yet. If only part of the
+     * frame was written, the reader is misaligned for good, and sending
+     * the frame again would only add more bytes the reader cannot use. */
+    if (wrote == 0) return FRAME_FULL;
+    if ((STRLEN)wrote == size) return FRAME_WRITTEN;
+    if (queue) SvREFCNT_dec(av_shift(queue));
+    throw_invalid(aTHX_ self, form("partial write: %ld of %ld bytes", (long)wrote, (long)size));
+    return FRAME_FULL;    /* not reached */
 }
 
 /* A writer set to block whose handle is non-blocking (always the case on
@@ -395,22 +377,36 @@ static void flush_queue(pTHX_ HV *self, bool blocking) {
     store_iv(aTHX_ self, "_flushing", 1);
 
     while (av_len(queue) >= 0) {
-        SV **entry = av_fetch(queue, 0, 0);
+        SV **entry;
         STRLEN size;
         const char *frame;
+        int got;
 
+        /* Run the handler of a pending signal before a write that may block. A
+         * signal that arrives between this check and write(2) still waits. The
+         * handler can close the pipe, and another file can then get the same
+         * descriptor, so look up the queue and the descriptor again. */
+        if (PL_sig_pending) {
+            PERL_ASYNC_CHECK();
+            fd    = -1;
+            queue = out_queue(aTHX_ self, FALSE);
+            if (!queue || av_len(queue) < 0) break;
+        }
+
+        entry = av_fetch(queue, 0, 0);
         if (!entry) croak("Corrupt output queue");
         frame = SvPVbyte(*entry, size);
 
         if (fd < 0) fd = write_fd(aTHX_ self);
 
-        if (write_frame(aTHX_ self, fd, frame, size, TRUE, queue) != FRAME_WRITTEN) {
+        got = write_frame(aTHX_ self, fd, frame, size, queue);
+        if (got == FRAME_WRITTEN) {
+            SvREFCNT_dec(av_shift(queue));
+        }
+        else if (got == FRAME_FULL) {
             if (!blocking) break;
             wait_for_room();
-            continue;
         }
-
-        SvREFCNT_dec(av_shift(queue));
     }
 
     LEAVE;
@@ -418,11 +414,12 @@ static void flush_queue(pTHX_ HV *self, bool blocking) {
 
 /* Send one frame now, or queue it behind earlier output. Returns FALSE
  * once it had to queue (a full non-blocking pipe, or a signal arrived), after
- * which every later frame is queued too and flush_queue() sends them. */
+ * which every later frame is queued too. flush_queue() runs the signal's
+ * handler and sends them. */
 static bool send_frame(pTHX_ HV *self, int fd, int thread, bool blocking, bool queue_only, const char *frame, STRLEN size) {
     if (!queue_only) {
-        for (;;) {
-            int got = write_frame(aTHX_ self, fd, frame, size, FALSE, NULL);
+        while (!PL_sig_pending) {
+            int got = write_frame(aTHX_ self, fd, frame, size, NULL);
             if (got == FRAME_WRITTEN) return TRUE;
             if (got == FRAME_INTERRUPTED || !blocking) break;
             wait_for_room();
@@ -829,20 +826,22 @@ write_message(self_sv, data_sv = &PL_sv_undef)
         lead  = truthy(aTHX_ self, "mixed_data_mode") ? 2 : 0;
         chunk = (STRLEN)get_pipe_buf(aTHX) - (lead ? MESSAGE_HEAD : PSIZE);
 
-        fd         = write_fd(aTHX_ self);
         blocking   = write_blocking(aTHX_ self, NULL);
-        pid        = (int)getpid();
-        /* tid() may call into Perl, where a signal handler can queue output or
-         * change the caller's string, so it runs before the string is read,
-         * and the queue is checked after it. Nothing below runs Perl code
-         * while data points into the string. */
-        thread     = tid(aTHX);
-        drop_inherited_output(aTHX_ self, thread);
 
-        /* Send the bytes the string is stored as, and flag a UTF-8 string so the
-         * reader can hand back the same string. */
+        /* tid() may call into Perl, where a signal handler can change the
+         * caller's string, so it runs before the string is read. Send the bytes
+         * the string is stored as, and flag a UTF-8 string so the reader can
+         * hand back the same string. */
+        thread     = tid(aTHX);
         data       = SvPV_nomg(data_sv, dlen);
         utf8       = SvUTF8(data_sv) ? SIZE_UTF8_FLAG : 0;
+
+        /* A handler, or the code behind an object's string, can also close the
+         * pipe, queue output or fork, so look at all of that now. Nothing below
+         * runs Perl code while data points into the string. */
+        pid        = (int)getpid();
+        fd         = write_fd(aTHX_ self);
+        drop_inherited_output(aTHX_ self, thread);
         queue      = out_queue(aTHX_ self, FALSE);
         queue_only = queue && av_len(queue) >= 0;
         parts      = dlen / chunk + ((dlen % chunk) ? 1 : 0);
@@ -877,8 +876,7 @@ write_message(self_sv, data_sv = &PL_sv_undef)
                 queue_only = TRUE;
         }
 
-        queue = out_queue(aTHX_ self, FALSE);
-        if (queue && av_len(queue) >= 0) flush_queue(aTHX_ self, blocking);
+        if (queue_only) flush_queue(aTHX_ self, blocking);
 
         SP = PL_stack_base + ax - 1;
         XPUSHs(sv_2mortal(newSVuv(parts)));
@@ -906,11 +904,11 @@ write_burst(self_sv, data_sv)
          * can change the caller's string, so call them before reading it. */
         blocking = write_blocking(aTHX_ self, NULL);
         thread   = tid(aTHX);
-        drop_inherited_output(aTHX_ self, thread);
         (void)get_pipe_buf(aTHX);
 
         /* The stored bytes, as they are. A burst has no header to mark UTF-8. */
-        data  = SvPV_nomg(data_sv, dlen);
+        data = SvPV_nomg(data_sv, dlen);
+        drop_inherited_output(aTHX_ self, thread);
         queue = out_queue(aTHX_ self, FALSE);
 
         if (truthy(aTHX_ self, "mixed_data_mode")) {
@@ -935,9 +933,8 @@ write_burst(self_sv, data_sv)
             XSRETURN_IV(1);
         }
 
-        send_frame(aTHX_ self, write_fd(aTHX_ self), thread, blocking, queue && av_len(queue) >= 0, data, dlen);
-        queue = out_queue(aTHX_ self, FALSE);
-        if (queue && av_len(queue) >= 0) flush_queue(aTHX_ self, blocking);
+        if (!send_frame(aTHX_ self, write_fd(aTHX_ self), thread, blocking, queue && av_len(queue) >= 0, data, dlen))
+            flush_queue(aTHX_ self, blocking);
 
         SP = PL_stack_base + ax - 1;
         XPUSHs(sv_2mortal(newSViv(1)));

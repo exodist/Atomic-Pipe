@@ -11,6 +11,7 @@ BEGIN {
     sub DB::DB { $between->() if caller eq 'Atomic::Pipe' && $countdown && !--$countdown }
 }
 use Atomic::Pipe;
+use POSIX qw/SIGUSR1 SIG_BLOCK SIG_UNBLOCK sigprocmask/;
 
 # A signal handler can run while an XS method calls one of the module's Perl
 # methods. This class calls $HANDLER in the methods that a read calls, so
@@ -28,6 +29,16 @@ package Handled::Pipe {
 package Handled::Text {
     use overload '""' => sub { $_[0]->(); 'hello' }, '&{}' => sub { ${$_[0]} };
     sub new { my ($class, $code) = @_; return bless \$code, $class }
+}
+
+# Perl runs signal handlers between statements. If the argument list of a call
+# unblocks this signal, its handler therefore runs in the XS code.
+sub blocked_signal {
+    my ($signal) = @_;
+    my $set = POSIX::SigSet->new($signal);
+    sigprocmask(SIG_BLOCK, $set);
+    kill $signal => $$;
+    return $set;
 }
 
 for my $mixed (0, 1) {
@@ -117,5 +128,34 @@ for my $mixed (0, 1) {
         ok($r->eof, 'the writer was closed');
     };
 }
+
+subtest 'the handler closes the pipe during a write' => sub {
+    for my $case ([write_message => 'x' x 500_000], [write_burst => 'x' x 100]) {
+        my ($method, $data) = @$case;
+
+        # A file that the handler opens can get the descriptor of the pipe.
+        open(my $file, '+>', undef) or die "Could not open a file: $!";
+        my ($r, $w, $fd);
+        my $setup = sub { ($r, $w) = Atomic::Pipe->pair; $fd = fileno($w->wh) };
+        my $close = sub {
+            $w->close;
+            POSIX::dup2(fileno($file), $fd);
+        };
+
+        $setup->();
+        local $SIG{USR1} = $close;
+        my $signal = blocked_signal(SIGUSR1);
+        my $err    = dies { $w->$method((sigprocmask(SIG_UNBLOCK, $signal), $data)[1]) };
+        like($err, qr/^Cannot call write on a /, "$method dies after a signal handler closed the pipe");
+        POSIX::close($fd);
+
+        $setup->();
+        $err = dies { $w->$method(Handled::Text->new($close)) };
+        like($err, qr/^Cannot call write on a /, "$method dies after an object's string overloading closed the pipe");
+        POSIX::close($fd);
+
+        is(-s $file, 0, 'nothing was written to the file that got the descriptor');
+    }
+};
 
 done_testing;
