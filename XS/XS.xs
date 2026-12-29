@@ -826,7 +826,7 @@ BOOT:
     if (get_cv("Atomic::Pipe::PIPE_BUF", 0)) (void)get_pipe_buf(aTHX);
 
 void
-write_message(self_sv, data_sv = &PL_sv_undef)
+write_message(self_sv, data_sv = &PL_sv_undef, ...)
         SV *self_sv
         SV *data_sv
     PPCODE:
@@ -904,7 +904,7 @@ write_message(self_sv, data_sv = &PL_sv_undef)
     }
 
 void
-write_burst(self_sv, data_sv)
+write_burst(self_sv, data_sv = &PL_sv_undef, ...)
         SV *self_sv
         SV *data_sv
     PPCODE:

@@ -66,4 +66,14 @@ subtest same_mixed_bytes => sub {
     }
 };
 
+subtest arguments => sub {
+    # The pure-Perl methods ignore extra arguments, and die in their own words
+    # if the data is missing.
+    my ($r, $w) = Atomic::Pipe->pair;
+    for my $method (qw/write_message write_burst/) {
+        is($w->$method('data', 'extra'), 1, "$method ignores extra arguments");
+        like(dies { $w->$method() }, qr/^$method requires (?:a defined message|defined data)/, "$method without data");
+    }
+};
+
 done_testing;
