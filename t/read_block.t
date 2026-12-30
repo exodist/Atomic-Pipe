@@ -47,6 +47,7 @@ sync_signal($sync->{to_worker_w});
 cleanup();
 
 subtest 'a handled signal does not end a blocking read' => sub {
+    skip_all('Windows has no SIGUSR1') if $^O eq 'MSWin32';
     my ($r, $w) = Atomic::Pipe->pair;
     my $pid = fork // die "fork: $!";
     unless ($pid) { sleep 1; $w->write_message("after the signal"); exit 0 }
