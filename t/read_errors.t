@@ -1,9 +1,7 @@
 use Test2::V0;
 use Atomic::Pipe;
-use Time::HiRes qw/alarm/;
+use Time::HiRes ();
 use POSIX ();
-
-skip_all "uses select() on pipes" if $^O eq 'MSWin32';
 
 # A non-blocking reader whose handle was closed must report the error, not
 # treat the pipe as empty forever.
@@ -24,6 +22,11 @@ for my $blocking (0, 1) {
     alarm 0;
 }
 
+if ($^O eq 'MSWin32') {
+    done_testing;
+    exit 0;    # no signals that interrupt a read
+}
+
 # A signal handler closes the reader while a read waits, and another pipe gets
 # its descriptor. The read must not wait for that pipe. The timer repeats,
 # because a signal that comes just before a system call does not interrupt it.
@@ -38,9 +41,9 @@ local $SIG{ALRM} = sub {
     $r->close;
     POSIX::dup2(fileno($other_r->rh), $fd);
 };
-alarm 0.2, 2;
+Time::HiRes::alarm(0.2, 2);
 like(dies { $r->read_message }, qr/Could not read from the pipe|Not a read handle/, "a handle closed by a signal handler is reported");
-alarm 0;
+Time::HiRes::alarm(0);
 POSIX::close($fd);
 
 done_testing;

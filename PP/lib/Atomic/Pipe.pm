@@ -153,15 +153,15 @@ sub fill_buffer {
     my $to_read  = $self->{+READ_SIZE} || DEFAULT_READ_SIZE;
     my $blocking = $self->{+READ_BLOCKING} // 1;
 
-    if (IS_WIN32) {
+    # The sysread below reports a closed handle.
+    if (IS_WIN32 && defined(fileno($rh))) {
         $to_read = min($self->_win32_pipe_ready(), $to_read) unless $blocking;
         return 0 unless $to_read;
     }
 
     # select() does the waiting, because other handles can share the blocking
     # mode of this one. If a signal handler closed the handle, a new file can
-    # have its descriptor, so look that up each time. The sysread below reports
-    # a closed handle.
+    # have its descriptor, so look that up each time.
     while (!IS_WIN32 && defined(my $fd = fileno($rh))) {
         vec(my $fds = '', $fd, 1) = 1;
 
