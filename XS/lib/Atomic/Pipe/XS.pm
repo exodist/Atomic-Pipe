@@ -45,20 +45,10 @@ There is nothing to call. Install it and L<Atomic::Pipe> uses it.
 
 =head1 BENCHMARKS
 
-These numbers come from one writer process and one reader on Linux, perl
-5.44, with a 64 KB pipe. Each number is the median of three runs.
-
-    Operation             Pure Perl         XS                Speedup
-    message, 100 bytes    444,000/s         3,410,000/s       7.7x
-    message, 16 KB        141,000/s         384,000/s         2.7x
-    message, 1.6 MB       1,210/s           4,480/s           3.7x
-    mixed, 100 B message  441,000/s         3,380,000/s       7.7x
-    mixed, 100 B burst    480,000/s         4,400,000/s       9.2x
-    mixed, 80 B line      2,100,000/s       5,780,000/s       2.7x
-
-Messages of a few hundred bytes gain the most, because the pure-Perl cost
-per message is mostly fixed overhead. Large messages are limited by copying
-and by the pipe itself.
+L<Atomic::Pipe/"XS ENHANCEMENTS"> compares the speed of the pure-Perl code and
+the XS code. Messages of a few hundred bytes gain the most, because the
+pure-Perl cost per message is mostly fixed overhead. Large messages are limited
+by copying and by the pipe itself.
 
 =head1 SOURCE
 

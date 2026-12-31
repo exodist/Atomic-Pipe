@@ -1307,37 +1307,6 @@ on Hurd than on other systems.
 
 =back
 
-=head1 XS ENHANCEMENTS
-
-If you need more speed, install L<Atomic::Pipe::XS>. Atomic::Pipe then uses it
-automatically, with the same API and the same bytes on the pipe.
-C<< Atomic::Pipe->BACKEND >> returns C<'XS'> if it is in use, and C<'PP'> if
-not.
-
-In these cases Atomic::Pipe uses its pure-Perl code instead, without a
-warning:
-
-=over 4
-
-=item * The platform is Windows.
-
-=item * The C<ATOMIC_PIPE_NO_XS> environment variable was true when Atomic::Pipe was loaded.
-
-=item * Atomic::Pipe::XS fails to load, or its version does not fit this version of Atomic::Pipe. To fix that, install the latest version of both.
-
-=back
-
-These numbers come from one writer process and one reader on Linux, perl
-5.44, with a 64 KB pipe. Each number is the median of three runs.
-
-    Operation             Pure Perl         XS                Speedup
-    message, 100 bytes    444,000/s         3,410,000/s       7.7x
-    message, 16 KB        141,000/s         384,000/s         2.7x
-    message, 1.6 MB       1,210/s           4,480/s           3.7x
-    mixed, 100 B message  441,000/s         3,380,000/s       7.7x
-    mixed, 100 B burst    480,000/s         4,400,000/s       9.2x
-    mixed, 80 B line      2,100,000/s       5,780,000/s       2.7x
-
 =head1 SYNOPSIS
 
 =for highlighter language=perl
@@ -1378,6 +1347,39 @@ To read and write without waiting, turn blocking off:
 
 To read what a process prints as well as its messages, see
 L</"MIXED DATA MODE">. To wait for several pipes at once, see C<rh()>.
+
+=head1 XS ENHANCEMENTS
+
+If you need more speed, install L<Atomic::Pipe::XS>. Atomic::Pipe then uses it
+automatically, with the same API and the same bytes on the pipe.
+C<< Atomic::Pipe->BACKEND >> returns C<'XS'> if it is in use, and C<'PP'> if
+not.
+
+In these cases Atomic::Pipe uses its pure-Perl code instead, without a
+warning:
+
+=over 4
+
+=item * The platform is Windows.
+
+=item * The C<ATOMIC_PIPE_NO_XS> environment variable was true when Atomic::Pipe was loaded.
+
+=item * Atomic::Pipe::XS fails to load, or its version does not fit this version of Atomic::Pipe. To fix that, install the latest version of both.
+
+=back
+
+=for highlighter language=text
+
+These numbers come from one writer process and one reader on Linux, perl
+5.44, with a 64 KB pipe. Each number is the median of three runs.
+
+    Operation             Pure Perl         XS                Speedup
+    message, 100 bytes    438,000/s         3,140,000/s       7.2x
+    message, 16 KB        117,000/s         402,000/s         3.4x
+    message, 1.6 MB       1,370/s           4,490/s           3.3x
+    mixed, 100 B message  412,000/s         3,270,000/s       8.0x
+    mixed, 100 B burst    469,000/s         4,130,000/s       8.8x
+    mixed, 80 B line      1,970,000/s       5,370,000/s       2.7x
 
 =head1 MIXED DATA MODE
 
