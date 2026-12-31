@@ -16,8 +16,8 @@
 /* Agent Note: every method here works on the same hash keys as the pure-Perl
  * code in Atomic::Pipe, and calls back into it for anything off the hot path:
  * flush, throw_invalid, _assemble for parts that break a message, and the saved
- * _pp_* methods for debug reads, failed reads, lost messages, and writes while earlier output waits. ABI_VERSION in Atomic::Pipe::XS covers
- * that contract. */
+ * _pp_* methods for debug reads, failed reads, lost messages, and writes while
+ * earlier output waits. ABI_VERSION in Atomic::Pipe::XS covers that contract. */
 
 #define PSIZE          16
 #define SIZE_UTF8_FLAG 0x40000000U
@@ -670,7 +670,7 @@ static bool mixed_step(pTHX_ HV *self, bool peek_line, bool no_read, mixed_resul
             nread += got;
             if (got) continue;
         }
-        if (has_errors(aTHX_ self)) return TRUE;    /* a timeout */
+        if (has_errors(aTHX_ self)) return TRUE;    /* from a signal handler that read */
 
         /* At EOF, take_frame and the line code above always make progress. */
         eof = truthy(aTHX_ self, "eof");

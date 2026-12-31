@@ -455,7 +455,6 @@ sub get_line_burst_or_data {
             $read += $got;
             next if $got;
         }
-        next if $self->{+STATE} && $self->{+STATE}->{errors};    # a timeout
 
         # At EOF, _take_frame and the line code above always make progress.
         next if $self->{+EOF} && (length($self->{+IN_BUFFER}) || length($self->{+LINES}));
@@ -1187,7 +1186,6 @@ sub read_message {
         my @part = $self->_take_part(0, $psize);
         unless (@part) {
             next if $self->fill_buffer;
-            next if $self->{+STATE} && $self->{+STATE}->{errors};    # a timeout
 
             # Nothing more came: EOF, or a non-blocking read found nothing. At
             # EOF, leftover bytes are a part that was cut short, and messages
