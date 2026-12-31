@@ -4,20 +4,44 @@ Atomic::Pipe - Send atomic messages from multiple writers across a POSIX pipe.
 
 # DESCRIPTION
 
-If several processes or threads write to one pipe, their writes can arrive
-mixed together, with one message cut into pieces by another. Atomic::Pipe
-lets many writers send messages of any size down one pipe, and the reader
-gets each message whole.
+Normally if you write to a pipe from multiple processes/threads, the messages
+will come mixed together unpredictably. Some messages may be interrupted by
+parts of messages from other writers. This module takes advantage of some POSIX
+specifications to allow multiple writers to send arbitrary data down a pipe in
+atomic chunks to avoid the issue.
 
-POSIX makes a write to a pipe atomic when it is no larger than `PIPE_BUF`
-bytes (4096 on Linux). Data from other writers cannot end up in the middle of
-such a write (see [pipe(7)](https://man7.org/linux/man-pages/man7/pipe.7.html)).
-Atomic::Pipe splits each message into parts that fit, sends each part in one
-write, and reassembles the parts on the reader. ["WIRE FORMAT"](#wire-format) shows the
-bytes it sends.
+**NOTE:** This only works for POSIX compliant pipes on POSIX compliant systems,
+and on Windows with [Win32::API](https://metacpan.org/pod/Win32%3A%3AAPI) and [Win32API::File](https://metacpan.org/pod/Win32API%3A%3AFile). Also some features may
+not be available on older systems, or some platforms.
 
-Messages from one process or thread arrive in the order they were sent.
-Messages from different writers can arrive in any order.
+Also: [https://man7.org/linux/man-pages/man7/pipe.7.html](https://man7.org/linux/man-pages/man7/pipe.7.html)
+
+    POSIX.1 says that write(2)s of less than PIPE_BUF bytes must be
+    atomic: the output data is written to the pipe as a contiguous
+    sequence.  Writes of more than PIPE_BUF bytes may be nonatomic: the
+    kernel may interleave the data with data written by other processes.
+    POSIX.1 requires PIPE_BUF to be at least 512 bytes.  (On Linux,
+    PIPE_BUF is 4096 bytes.) [...]
+
+Under the hood this module will split your message into small sections of
+slightly smaller than the PIPE\_BUF limit. Each section is sent as 1 atomic
+chunk with a 16 byte header consisting of four 32-bit fields: the process id it
+came from, the thread id it came from, a chunk ID (in descending order, so if
+there are 3 chunks the first will have id 2, the second 1, and the final chunk
+is always 0 allowing a flush as it knows it is done) and the length of the data
+section to follow. ["WIRE FORMAT"](#wire-format) has the details. It calls the chunks
+parts, and so do the error messages.
+
+**NOTE:** Bursts and printed lines are byte strings. If you have a
+wide-character (unicode) string, encode it (e.g. with ["encode" in Encode](https://metacpan.org/pod/Encode#encode)) before
+passing it to `write_burst()`; decode on the read side. You do not need to
+encode what you pass to `write_message()`, the reader returns an equal string.
+
+On the receiving end this module will read chunks and re-assemble them based on
+the header data. So the reader will always get complete messages. Note that
+message order is not guaranteed when messages are sent from multiple processes
+or threads. Though all messages from any given thread/process should be in
+order.
 
 **NOTES:**
 
@@ -28,23 +52,44 @@ once every copy of the read handle is closed.
 2. Use only one reader for each pipe. If two objects or two processes read from
 the same pipe, each of them gets only part of the data, and messages can be
 lost or damaged.
-3. You can send text in a message without encoding it, and the reader returns an
-equal string. Printed lines and bursts (see `write_burst()`) arrive as bytes.
-Encode text before you send it that way, and decode it on the reader.
-4. To encode everything that you print in ["MIXED DATA MODE"](#mixed-data-mode), put a layer such
+3. To encode everything that you print in ["MIXED DATA MODE"](#mixed-data-mode), put a layer such
 as `:utf8` on the handle that you print to. Do not put a layer on the handles
 returned by `rh()` and `wh()`. From perl 5.30 on, reads and writes on such a
 handle can die.
-5. Both ends of a pipe must run the same version of Atomic::Pipe. Mixing
+4. Both ends of a pipe must run the same version of Atomic::Pipe. Mixing
 versions is not supported and can lose messages.
-6. On Windows, Atomic::Pipe needs [Win32::API](https://metacpan.org/pod/Win32%3A%3AAPI) and [Win32API::File](https://metacpan.org/pod/Win32API%3A%3AFile).
-7. On GNU/Hurd, messages and bursts from several writers to one named FIFO can
+5. On GNU/Hurd, messages and bursts from several writers to one named FIFO can
 arrive mixed together when the FIFO is nearly full. Unnamed pipes keep them
 whole. Each time an unnamed pipe fills, a blocking writer waits about 20 ms
 before it tries again. A writer that outpaces its reader is therefore slower
 on Hurd than on other systems.
 
 # SYNOPSIS
+
+    use Atomic::Pipe;
+
+    my ($r, $w) = Atomic::Pipe->pair;
+
+    # Chunks will be set to the number of atomic chunks the message was split
+    # into. It is fine to ignore the value returned, it will always be an
+    # integer 1 or larger.
+    my $chunks = $w->write_message("Hello");
+
+    # $msg now contains "Hello";
+    my $msg = $r->read_message;
+
+    # Note, you can set the reader to be non-blocking:
+    $r->blocking(0);
+
+    # Writer too (but buffers unwritten items until your next write_burst(),
+    # write_message(), or flush(), or will do a writing block when the pipe
+    # instance is destroyed.
+    $w->blocking(0);
+
+    # $msg2 will be undef as no messages were sent, and blocking is turned off.
+    my $msg2 = $r->read_message;
+
+Several writers, and a loop that ends when all of them are done:
 
     use Atomic::Pipe;
 
@@ -69,16 +114,38 @@ on Hurd than on other systems.
         print "$msg\n";
     }
 
-To read and write without waiting, turn blocking off:
+Fork example from tests:
 
-    # If no message is ready, $msg is undef.
-    $r->blocking(0);
-    my $msg = $r->read_message;
+    use Test2::V0;
+    use Test2::Require::RealFork;
+    use Test2::IPC;
+    use Atomic::Pipe;
 
-    # A non-blocking writer uses a queue. Later writes and flush() send what
-    # is queued. Destroying the writer blocks until the queue is sent.
-    $w->blocking(0);
-    $w->write_message("Hello");
+    my ($r, $w) = Atomic::Pipe->pair;
+
+    # For simplicity
+    $SIG{CHLD} = 'IGNORE';
+
+    # Forks and runs your coderef, then exits.
+    sub worker(&) { ... }
+
+    worker { is($w->write_message("aa" x $w->PIPE_BUF), 3, "$$ Wrote 3 chunks") };
+    worker { is($w->write_message("bb" x $w->PIPE_BUF), 3, "$$ Wrote 3 chunks") };
+    worker { is($w->write_message("cc" x $w->PIPE_BUF), 3, "$$ Wrote 3 chunks") };
+
+    my @messages = ();
+    push @messages => $r->read_message for 1 .. 3;
+
+    is(
+        [sort @messages],
+        [sort(('aa' x $w->PIPE_BUF), ('bb' x $w->PIPE_BUF), ('cc' x $w->PIPE_BUF))],
+        "Got all 3 long messages, not mangled or mixed, order not guaranteed"
+    );
+
+    # Wait until all workers are done
+    1 while wait != -1;
+
+    done_testing;
 
 To read what a process prints as well as its messages, see
 ["MIXED DATA MODE"](#mixed-data-mode). To wait for several pipes at once, see `rh()`.
@@ -110,12 +177,91 @@ These numbers come from one writer process and one reader on Linux, perl
 
 # MIXED DATA MODE
 
-Use mixed data mode to read the printed output of a process and its messages
-from the same pipe. The process prints to a copy of the write handle, which
-can replace its STDOUT or STDERR, and sends messages with the writer. On the
-reader, `get_line_burst_or_data()` returns the next printed line, message, or
-burst. A burst is a short string that is sent in one atomic write (see
-`write_burst()`).
+Mixed data mode is a special use-case for Atomic::Pipe. In this mode the
+assumption is that the writer end of the pipe uses the pipe as STDOUT or
+STDERR, and as such a lot of random non-atomic prints can happen on the writer
+end of the pipe. The special case is when you want to send atomic-chunks of
+data inline with the random prints, and in the end extract the data from the
+noise. The atomic nature of messages and bursts makes this possible.
+
+Please note that mixed data mode makes use of 3 ASCII control characters:
+
+- SHIFT OUT (^N or \\x0E)
+
+    Used to start a burst
+
+- DEVICE CONTROL 1 (^Q or \\x11)
+
+    If this directly follows a SHIFT-OUT it marks a burst that is not part of a
+    data-message.
+
+- DATA LINK ESCAPE (^P or \\x10)
+
+    If this directly follows a SHIFT-OUT it marks the burst as being part of a
+    data-message.
+
+If the random prints include SHIFT OUT followed by what looks like a valid
+header (see ["WIRE FORMAT"](#wire-format)) then they will confuse the read-side parser and
+some data can be lost. In practice this is unlikely to cause issues, even when
+printing a binary file or random noise.
+
+Bursts and data-messages may contain any data/characters/bytes as they include
+a length.
+
+    my $data = "some message data";
+
+    # Create a pair in mixed-data mode
+    my ($r, $w) = Atomic::Pipe->pair(mixed_data_mode => 1);
+
+    # Open STDOUT to the write handle
+    open(STDOUT, '>&', $w->wh) or die "Could not clone write handle: $!";
+
+    # For sanity
+    STDOUT->autoflush(1);
+
+    print "A line!\n";
+
+    print "Start a line ..."; # Note no "\n"
+
+    # Any number of newlines is fine the message will send/receive as a whole.
+    $w->write_burst("This is a burst message\n\n\n");
+
+    # Data will be broken into atomic chunks and sent
+    $w->write_message($data);
+
+    print "... Finish the line we started earlier\n";
+
+    my ($type, $got) = $r->get_line_burst_or_data;
+    # Type: 'line'
+    # Data: "A line!\n"
+
+    ($type, $got) = $r->get_line_burst_or_data;
+    # Type: 'burst'
+    # Data: "This is a burst message\n\n\n"
+
+    ($type, $got) = $r->get_line_burst_or_data;
+    # Type: 'message'
+    # Data: $data
+
+    ($type, $got) = $r->get_line_burst_or_data;
+    # Type: 'line'
+    # Data: "Start a line ...... Finish the line we started earlier\n"
+
+    # mixed-data mode is non-blocking by default
+    ($type, $got) = $r->get_line_burst_or_data;
+    # Type: undef
+    # Data: undef
+
+You can also turn on mixed-data mode after construction, but you must do so on both ends:
+
+    $r->set_mixed_data_mode();
+    $w->set_mixed_data_mode();
+
+Doing so will make the reader non-blocking, and will make all bursts/messages
+include the necessary control characters.
+
+To read everything that another process prints, and its messages, use a reader
+that blocks:
 
     use Atomic::Pipe;
 
@@ -149,51 +295,9 @@ burst. A burst is a short string that is sent in one atomic write (see
         warn "Lost a message: $got->{reason}\n" if $type eq 'error';
     }
 
-A burst or a message can arrive in the middle of a printed line. The reader
-then returns the burst or the message first, and the whole line after it. In
-this example the reader does not block, which is the default in mixed data
-mode:
-
-    my ($r, $w) = Atomic::Pipe->pair(mixed_data_mode => 1);
-
-    open(STDOUT, '>&', $w->wh) or die "Could not redirect STDOUT: $!";
-    STDOUT->autoflush(1);
-
-    print "Start a line ..."; # Note no "\n"
-
-    # A burst may hold any bytes, including newlines. The reader gets it whole.
-    $w->write_burst("This is a burst message\n\n\n");
-    $w->write_message("some message data");
-
-    print "... Finish the line we started earlier\n";
-
-    my ($type, $got) = $r->get_line_burst_or_data;
-    # Type: 'burst'
-    # Got:  "This is a burst message\n\n\n"
-
-    ($type, $got) = $r->get_line_burst_or_data;
-    # Type: 'message'
-    # Got:  "some message data"
-
-    ($type, $got) = $r->get_line_burst_or_data;
-    # Type: 'line'
-    # Got:  "Start a line ...... Finish the line we started earlier\n"
-
-    # Nothing is left, so this returns an empty list.
-    ($type, $got) = $r->get_line_burst_or_data;
-    # Type: undef
-    # Got:  undef
-
-To turn on mixed data mode after construction, call `set_mixed_data_mode()`
-on both ends.
-
-**NOTES:**
-
-1. Only messages and bursts are protected from mixing. If several processes print
-to the pipe, turn on autoflush and print each line with a single `print`.
-Lines that are longer than `PIPE_BUF` bytes can still mix.
-2. Printed text can hold any bytes. Printed binary data is very unlikely to be
-mistaken for a message or a burst (see ["WIRE FORMAT"](#wire-format)).
+**NOTE:** Only messages and bursts are protected from mixing. If several
+processes print to the pipe, turn on autoflush and print each line with a
+single `print`. Lines that are longer than `PIPE_BUF` bytes can still mix.
 
 # LOST MESSAGES
 
@@ -242,7 +346,7 @@ When a signal handler returns, the interrupted read or write goes on.
 
 - $bytes = Atomic::Pipe->PIPE\_BUF
 
-    Returns the most bytes one write to a pipe can send atomically, or 512 if
+    Get the maximum number of bytes for an atomic write to a pipe. This is 512 if
     POSIX does not report it.
 
 - $name = Atomic::Pipe->BACKEND
@@ -253,9 +357,10 @@ When a signal handler returns, the interrupted read or write goes on.
 - ($r, $w) = Atomic::Pipe->pair
 - ($r, $w) = Atomic::Pipe->pair(%params)
 
-    Creates a pipe and returns a reader and a writer for it.
+    Create a pipe, returns a list consisting of a reader and a writer.
 
-    **Arguments:**
+    All constructors accept the same optional `%params`, and croak if given any
+    other option:
 
     - max\_read => $bytes - Optional: Limits how much one `get_line_burst_or_data()` call reads on a non-blocking reader, see `max_read()`. The default is 131072.
     - mixed\_data\_mode => $bool - Optional: When true, printed lines can share the pipe with messages and bursts, see ["MIXED DATA MODE"](#mixed-data-mode). The default is off.
@@ -263,16 +368,17 @@ When a signal handler returns, the interrupted read or write goes on.
     - read\_size => $bytes - Optional: Sets how many bytes the reader tries to read at a time. The default is 65536 on most systems.
     - write\_blocking => $bool - Optional: When true, writing waits until the pipe has room. When false, writing queues what does not fit. The default is 1.
 
-    Every constructor takes these options, and croaks if given any other option. A
-    writer ignores `read_blocking`, and a reader ignores `write_blocking`. To
+    A writer ignores `read_blocking`, and a reader ignores `write_blocking`. To
     change an option later, call the method with the same name. To turn on mixed
     data mode later, call `set_mixed_data_mode()`.
 
 - $p = Atomic::Pipe->new
 - $p = Atomic::Pipe->new(%params)
 
-    Returns one object that holds both ends of a new pipe. Most code should call
-    `pair()` instead. To split the object into a reader and a writer, see
+    If you really must have a `new()` method it is here for you to abuse. The
+    returned pipe has both handles, it is your job to then turn it into 2 clones
+    one with the reader and one with the writer. It is also your job to make sure
+    you do not have too many handles floating around preventing an EOF. See
     ["SPLITTING THE PIPE INTO READER AND WRITER"](#splitting-the-pipe-into-reader-and-writer).
 
     **NOTES:**
@@ -286,62 +392,87 @@ When a signal handler returns, the interrupted read or write goes on.
 - $r = Atomic::Pipe->read\_fifo($FIFO\_PATH, %params)
 - $w = Atomic::Pipe->write\_fifo($FIFO\_PATH, %params)
 
-    Open an existing FIFO (named pipe) and return a reader or a writer. Both croak
-    if `$FIFO_PATH` is not a FIFO. To create a FIFO, call `mkfifo()` from
-    [POSIX](https://metacpan.org/pod/POSIX).
+    These 2 constructors let you connect to a FIFO by filesystem path.
 
-    **NOTES:**
+    The interface difference (read\_fifo and write\_fifo vs specifying a mode) is
+    because the modes to use for fifo's are not obvious (`'+<'` for reading).
 
-    1. A reader from `read_fifo()` never reaches EOF, because it holds a write handle
-    itself. Once all writers are gone, a blocking read waits forever. Send your
-    own "done" message, or use a non-blocking reader with your own exit condition.
-    2. `write_fifo()` blocks until some process has the FIFO open for reading.
+    **NOTE:** THERE IS NO EOF for the read-end in the process that opened the fifo
+    with `read_fifo()`, because it holds a write handle itself. You need to figure
+    out when the last message is received on your own somehow. If you use blocking
+    reads in a loop with no loop exit condition then the loop will never end even
+    after all writers are gone.
+
+    Both croak if `$FIFO_PATH` is not a FIFO. To create a FIFO, call `mkfifo()`
+    from [POSIX](https://metacpan.org/pod/POSIX). `write_fifo()` blocks until some process has the FIFO open for
+    reading.
 
 - $p = Atomic::Pipe->from\_fh($fh, %params)
 - $p = Atomic::Pipe->from\_fh($mode, $fh, %params)
 
-    Returns a reader or a writer for `$fh`. Croaks if `$fh` is not a pipe.
-    Closing the object does not close `$fh`, so close both when you are done.
+    Create an instance around an existing filehandle (A clone of the handle will be
+    made and kept internally). Closing the instance does not close `$fh`, so close
+    both when you are done.
 
-    On Linux you can leave out `$mode`. You then get a reader for a read handle or
-    a writer for a write handle, on a duplicate of the handle. Pass `$mode` on
-    other platforms. On some of them, such as FreeBSD and Solaris, `from_fh()`
-    croaks without it.
+    This will fail if the handle is not a pipe.
+
+    If no mode is provided this constructor will determine the mode (reader or
+    writer) for you from the given handle. **Note:** This works on linux, but not
+    BSD or Solaris, on most platforms you must provide a mode.
 
     Valid modes:
 
-    - '<&'
-
-        Returns a reader on a duplicate of the handle.
-
-    - '<&='
-
-        Returns a reader that uses the same file descriptor.
-
     - '>&'
 
-        Returns a writer on a duplicate of the handle.
+        Write-only.
 
     - '>&='
 
-        Returns a writer that uses the same file descriptor.
+        Write-only and reuse fileno.
+
+    - '<&'
+
+        Read-only.
+
+    - '<&='
+
+        Read-only and reuse fileno.
 
 - $p = Atomic::Pipe->from\_fd($mode, $fd, %params)
 
-    Returns a reader or a writer for file descriptor number `$fd`. Croaks if
-    `$fd` is not a pipe. `$mode` is required. The valid modes are listed under
-    `from_fh()`.
+    `$fd` must be a file descriptor number.
+
+    This will fail if the fd is not a pipe.
+
+    You must specify one of these modes (as a string):
+
+    - '>&'
+
+        Write-only.
+
+    - '>&='
+
+        Write-only and reuse fileno.
+
+    - '<&'
+
+        Read-only.
+
+    - '<&='
+
+        Read-only and reuse fileno.
 
 ## OBJECT METHODS
 
 ### PRIMARY INTERFACE
 
-- $parts = $w->write\_message($msg)
+- $chunks = $p->write\_message($msg)
 
-    Sends `$msg`, a string of any length. An empty string is a valid message. To
-    send a data structure, serialize it first, for example with [JSON::PP](https://metacpan.org/pod/JSON%3A%3APP).
-    Returns the number of atomic parts that the message was split into, which is
-    always 1 or more.
+    Send a message in atomic chunks. Returns the number of chunks, which is always
+    1 or more.
+
+    `$msg` is a string of any length. An empty string is a valid message. To send
+    a data structure, serialize it first, for example with [JSON::PP](https://metacpan.org/pod/JSON%3A%3APP).
 
     A non-blocking writer can return before everything is sent. Later writes and
     `flush()` send the rest, and `pending_output()` tells you whether anything
@@ -360,13 +491,13 @@ When a signal handler returns, the interrupted read or write goes on.
     `write_burst()` on this object. When a writer is destroyed, you get a warning
     instead of an error.
 
-- $msg = $r->read\_message
-- $info = $r->read\_message(debug => 1)
+- $msg = $p->read\_message
+- $info = $p->read\_message(debug => 1)
 
-    Returns the next message. A blocking reader waits until a message arrives, and
-    returns undef once every writer has closed the pipe. A non-blocking reader
-    returns undef when no whole message is ready. Call `eof()` to find out
-    whether more can arrive.
+    Get the next message. This will block until a message is received unless you
+    set `$p->blocking(0)`. If blocking is turned off, and no message is ready,
+    this will return undef. This will also return undef when the pipe is closed
+    (EOF). Call `eof()` to find out which of the two it is.
 
     A message can be an empty string or `"0"`, so test the result with
     `defined()`. In list context you get an empty list instead of undef.
@@ -412,19 +543,18 @@ When a signal handler returns, the interrupted read or write goes on.
     4. If reading fails with an error such as `"Bad file descriptor"`, this croaks
     with `"Could not read from the pipe: ..."`.
 
-- $bool = $p->blocking
 - $p->blocking($bool)
+- $bool = $p->blocking
 
-    Returns 1 if the object waits when it reads or writes, and 0 if it does not. A
-    blocking reader waits for data. A blocking writer waits until the pipe has
-    room. When given a value, this sets the mode first. The default is 1, except
-    for a reader in mixed data mode, where it is 0.
+    Get/Set blocking status. This works on read and write handles. On non-blocking
+    writers this will write as many chunks/bursts as it can, then buffer any
+    remaining until your next write\_message(), write\_burst(), or flush(), at which
+    point it will write as much as it can again. If the instance is garbage
+    collected with chunks/bursts in the buffer it will block until all can be
+    written.
 
-    If a signal handler returns, the wait goes on (see ["SIGNAL HANDLERS"](#signal-handlers)).
-
-    A non-blocking writer sends what the pipe takes and queues the rest. Later
-    writes and `flush()` send what is queued. Destroying the writer blocks until
-    the queue is sent.
+    The default is to block, except for a reader in mixed data mode. If a signal
+    handler returns, the wait goes on (see ["SIGNAL HANDLERS"](#signal-handlers)).
 
     **NOTES:**
 
@@ -452,13 +582,15 @@ When a signal handler returns, the interrupted read or write goes on.
 
 - $bool = $p->pending\_output
 
-    Returns 1 if output is queued and not yet sent, and 0 otherwise.
+    True if the pipe is a non-blocking writer and there is pending output waiting
+    for a flush (and for the pipe to have room for the new data).
 
 - $w->flush()
 - $w->flush(blocking => 1)
 
-    Sends queued output. A non-blocking writer sends what fits and leaves the
-    rest queued. If nothing is queued, it does nothing.
+    Write any buffered items. This is only useful on writers that are in
+    non-blocking mode, it is a no-op everywhere else. It writes what fits, and
+    leaves the rest in the buffer.
 
     **Arguments:**
 
@@ -467,9 +599,11 @@ When a signal handler returns, the interrupted read or write goes on.
 - $bool = $r->eof()
 - $bool = $r->eof(no\_read => 1)
 
-    Returns 1 once every writer has closed the pipe and you have read everything
-    in it, and 0 before that. When a non-blocking read returns nothing, call this
-    to find out whether more can arrive.
+    True if all writers are closed, and the buffers do not contain any usable data.
+
+    Usable data means raw data that has yet to be processed, complete messages, or
+    complete data bursts. Any of these can still be retrieved using
+    `read_message()`, or `get_line_burst_or_data()`.
 
     On a blocking reader, `eof()` waits until data arrives or every writer closes
     the pipe. If the reader already has data that you have not read, `eof()`
@@ -485,13 +619,15 @@ When a signal handler returns, the interrupted read or write goes on.
 - $p->close()
 - $p->close(discard => 1)
 
-    Closes this end of the pipe, or both ends if the object has not been split.
-    Before closing the write handle, it sends any output queued by non-blocking
-    writes and blocks until that is sent.
+    Close this end of the pipe (or both ends if this is not yet split into
+    reader/writer pairs).
 
-    If the reader is gone, sending that output fails (see `write_message()`). The
-    handles are closed even if `close()` croaks. If an earlier write has already
-    failed, `close()` sends nothing and does not croak.
+    If the writer has output buffered by non-blocking writes, it is flushed
+    (blocking) before the write handle is closed so the data is not lost. The
+    flush is skipped if the pipe already hit `EPIPE` or is in an invalid state.
+
+    If the reader is gone, the flush fails (see `write_message()`). The handles are
+    closed even if `close()` croaks.
 
     If a signal handler dies during a write, the unsent parts of that message stay
     queued. Use `discard` if you do not want to wait until the reader makes room
@@ -505,36 +641,41 @@ When a signal handler returns, the interrupted read or write goes on.
 
 - $undef\_or\_bytes = $p->fits\_in\_burst($data)
 
-    Returns undef if `$data` does not fit in one burst. Otherwise it returns the
-    number of bytes the burst would write. In mixed data mode, that number
-    includes the 8 bytes of framing. On a plain pipe, an empty string returns 0,
-    so test the result with `defined()`.
+    This will return `undef` if the data DOES NOT fit in a burst. This will return
+    the size of the data in bytes if it will fit in a burst. In mixed data mode the
+    size includes 8 bytes of framing. The size of an empty string is 0 on a plain
+    pipe, so test the result with `defined()`.
 
-- $undef\_or\_true = $w->write\_burst($data)
+- $undef\_or\_true = $p->write\_burst($data)
 
-    Sends a short string in one atomic write. Use it on a plain pipe if the reader
-    is not Atomic::Pipe, or in mixed data mode, where `get_line_burst_or_data()`
-    returns the string with the type `'burst'`.
+    Attempt to write `$data` in a single atomic burst. If the data is too big to
+    write atomically this method will not write any data and will return `undef`.
+    If the data does fit in an atomic write then a true value will be returned.
 
-    Returns 1, even if a non-blocking writer only queued the data. If `$data` is
-    too long for one atomic write, it sends nothing and returns undef. The limit
-    is `PIPE_BUF` bytes on a plain pipe. In mixed data mode it is `PIPE_BUF - 8`
-    bytes, and never more than 65535.
+    **Note:** YOU MUST NOT USE `read_message()` when writing bursts. Outside of
+    mixed data mode this method sends the data as-is with no data-header or
+    modification. There, this method should be used when the other side is reading
+    the pipe directly without an Atomic::Pipe on the receiving end. In mixed data
+    mode, `get_line_burst_or_data()` returns the burst.
+
+    The primary use case of this is if you have multiple writers sending short
+    plain-text messages that will not exceed the atomic pipe buffer limit (minimum
+    of 512 bytes on systems that support atomic pipes according to POSIX).
+
+    The limit is `PIPE_BUF` bytes. In mixed data mode it is `PIPE_BUF - 8` bytes,
+    and never more than 65535.
 
     Croaks if `$data` is undefined, if this object has no open write handle, or
     if the reader is gone (see `write_message()`).
 
-    **NOTES:**
-
-    1. On a plain pipe the bytes are sent as they are, with no header. Do not call
-    `read_message()` on a plain pipe that carries bursts.
-    2. The reader gets bytes. If `$data` is text, encode it first, for example with
-    `encode_utf8()` from [Encode](https://metacpan.org/pod/Encode), and decode it on the reader.
-
 - $fh = $p->rh
+- $fh = $p->wh
 
-    Returns the read handle, or undef if this object is only a writer. Use it to
-    wait for data with `select()`, on one pipe or on several:
+    Get the read or write handles. You get undef if this object does not have that
+    handle.
+
+    Use the read handle to wait for data with `select()`, on one pipe or on
+    several:
 
         use IO::Select;
 
@@ -554,16 +695,13 @@ When a signal handler returns, the interrupted read or write goes on.
 
     On Windows `select()` works only on sockets, so it cannot wait for a pipe.
 
-- $fh = $p->wh
+- $read\_size = $p->read\_size()
+- $p->read\_size($read\_size)
 
-    Returns the write handle, or undef if this object is only a reader.
-
-- $bytes = $p->read\_size()
-- $p->read\_size($bytes)
-
-    Returns how many bytes the reader tries to read at a time. Most code never
-    needs to change it. When given a value, it sets the size first. The default is
-    65536 on most systems. Setting 0 or undef restores the default.
+    Get/set the read size. This is how much data to ATTEMPT to read each time
+    `fill_buffer()` is called. The default is 65,536 which is the default pipe
+    size on linux, though the value is hardcoded currently. Setting 0 or undef
+    restores the default.
 
 - $bytes = $p->max\_read
 - $p->max\_read($bytes)
@@ -580,54 +718,61 @@ When a signal handler returns, the interrupted read or write goes on.
 
 - $bytes = $p->fill\_buffer
 
-    Reads once from the pipe into the internal buffer and returns the number of
-    bytes read, or 0 if it read nothing. Use it to drain the pipe, so writers do
-    not block, without processing the data yet. Other methods call it as needed,
-    so most code never calls it.
+    Read a chunk of data from the pipe and store it in the internal buffer. Bytes
+    read are returned. This is only useful if you want to pull data out of the pipe
+    (maybe to unblock the writer?) but do not want to process any of the data yet.
+
+    This is automatically called as needed by other methods, usually you do not
+    need to use it directly.
 
     On a blocking reader it waits for data, and returns 0 only at EOF.
 
 ### RESIZING THE PIPE BUFFER
 
-With a larger pipe buffer, writers can send more before they have to wait for
-the reader:
+On some newer linux systems it is possible to get/set the pipe size. On
+supported systems these allow you to do that, on other systems they are no-ops,
+and any that return a value will return undef, except for `max_size()`. This
+needs perl 5.22 or later.
+
+**Note:** This has nothing to do with the similarly named `PIPE_BUF` which
+cannot be changed. This simply affects how much data can sit in a pipe before
+the writers block, it does not affect the max size of atomic writes.
+
+To let writers send as much as possible before they have to wait for the
+reader:
 
     $w->resize($w->max_size);
 
-Resizing needs Linux and perl 5.22 or later. Elsewhere `size()`, `resize()`
-and `resize_or_max()` do nothing and return undef (an empty list in list
-context), and `max_size()` still returns a number.
-
-**NOTES:**
-
-1. Resizing does not change `PIPE_BUF`, so the largest atomic write stays the
-same.
-
 - $bytes = $p->size
 
-    Returns the size of the pipe buffer in bytes.
+    Current size of the pipe buffer.
 
 - $bytes = $p->max\_size
 
-    Returns the largest size the pipe buffer can be set to. On Linux it reads
-    `/proc/sys/fs/pipe-max-size`. Where that cannot be read, it returns 1MB.
+    Maximum size the pipe buffer can be resized to. On Linux this is read from
+    `/proc/sys/fs/pipe-max-size`; on systems where it cannot be determined this
+    falls back to a conservative 1MB.
 
 - $bytes = $p->resize($bytes)
 
-    Asks to set the pipe buffer to `$bytes`. Returns the new size, which the
-    kernel may round up, or undef if the kernel refuses. Croaks unless `$bytes`
-    is a whole number from 1 to 2\*\*31-1.
+    Attempt to set the pipe size in bytes. It may not work, so check
+    `$p->size`.
+
+    Returns the new size, which the kernel may round up, or undef if it did not
+    work. Croaks unless `$bytes` is a whole number from 1 to 2\*\*31-1.
 
 - $bytes = $p->resize\_or\_max($bytes)
 
-    Asks to set the pipe buffer to `$bytes`, or to `max_size()` if `$bytes` is
-    larger than that. Returns the new size, or undef if the kernel refuses.
+    Attempt to set the pipe to the specified size, but if the size is larger than
+    the maximum fall back to the maximum size instead.
 
 ### SPLITTING THE PIPE INTO READER AND WRITER
 
-An object from `new()` holds both ends of the pipe. After a fork, call
-`reader()` in one process and `writer()` in the other, so that each process
-keeps only one end:
+If you used `Atomic::Pipe->new()` you need to now split the one object
+into readers and writers. These help you do that.
+
+For example, call `writer()` in one process and `reader()` in the other, so
+that each keeps only one end:
 
     my $p = Atomic::Pipe->new;
 
@@ -643,17 +788,21 @@ keeps only one end:
 
 - $bool = $p->is\_reader
 
-    Returns 1 if this object has only the read handle, and undef otherwise.
+    This returns true if this instance is ONLY a reader.
 
 - $bool = $p->is\_writer
 
-    Returns 1 if this object has only the write handle, and undef otherwise.
+    This returns true if this instance is ONLY a writer.
 
 - $r = $p->clone\_reader
+
+    This copies the object into a reader-only copy.
+
 - $w = $p->clone\_writer
 
-    Return a new reader or writer on a copy of the handle, with the settings of
-    the original object. Both die if the object does not have that handle.
+    This copies the object into a writer-only copy.
+
+    Both die if the object does not have that handle.
 
     **NOTES:**
 
@@ -672,53 +821,69 @@ keeps only one end:
 
 - $p->reader
 
-    Closes the write handle, so this object is only a reader. It first sends any
-    output queued by non-blocking writes, and blocks until that is sent. Croaks if
-    this object is already only a writer.
+    This turns the object into a reader-only. Note that if you have no
+    writer-copies then effectively makes it impossible to write to the pipe as you
+    cannot get a writer anymore.
+
+    Any output buffered by non-blocking writes is flushed (blocking) before the
+    write handle is closed.
 
 - $p->writer
 
-    Closes the read handle, so this object is only a writer. Croaks if this
-    object is already only a reader.
+    This turns the object into a writer-only. Note that if you have no
+    reader-copies then effectively makes it impossible to read from the pipe as you
+    cannot get a reader anymore.
 
 ### MIXED DATA MODE METHODS
 
 - $p->set\_mixed\_data\_mode
 
-    Turns on mixed data mode. Call it on both ends of the pipe. On a reader it
-    also turns off blocking. A writer keeps its blocking mode.
+    Enable mixed-data mode. Also makes read-side non-blocking. Call it on both ends
+    of the pipe.
 
 - ($type, $data) = $r->get\_line\_burst\_or\_data()
 - ($type, $data) = $r->get\_line\_burst\_or\_data(peek\_line => 1)
 - ($type, $data) = $r->get\_line\_burst\_or\_data(no\_read => 1)
 
-    Returns the next printed line, burst, or message from the pipe.
+    Get a line, a burst, or a message from the pipe. Non-blocking by default, will
+    return an empty list if no complete line/burst/message is ready. If you set the
+    reader to block, you get an empty list only at EOF.
 
-    A reader in mixed data mode does not block by default, so this returns an
-    empty list when nothing whole is ready. Call `eof()` to find out whether more
-    can arrive. If you set the reader to block, it waits for data, and you get an
-    empty list only once every writer has closed the pipe.
+    $type will be one of: `undef`, `'line'`, `'burst'`, `'message'`, `'peek'`, or `'error'`.
 
-    A non-blocking reader also returns an empty list, or `'peek'` if you asked
-    for it, once it has read `max_read()` bytes and still has nothing whole. The
-    data read so far stays buffered, and the next call continues from there. The
-    pipe may still hold data, so call again or wait with `select()` instead of
-    sleeping.
+    $data will either be `undef`, or a complete line, burst, message, or a buffered line that has no newline termination.
+    For `'error'` it is a hashref that describes a lost message (see ["LOST MESSAGES"](#lost-messages)).
 
-    `$type` is `'line'`, `'burst'`, `'message'`, `'peek'`, or `'error'`.
-    `$data` is the line, burst, or message. For `'error'`, it is a hashref
-    that describes a message that cannot be completed (see ["LOST MESSAGES"](#lost-messages)).
+    The `peek_line` option, when true, will cause this to return `'peek'` and a
+    buffered line not terminated by a newline, if such a line has been read and is
+    pending in the buffer. Calling this multiple times will return the same peek
+    line (and anything added to the buffer since the last read) until the buffer
+    reads a newline or hits EOF. A blocking reader waits for the whole line instead.
 
-    A line ends at `\n`, `\r\n`, or a lone `\r`. If the buffer ends with
+    The `no_read` option, when true, will cause this to return only what is already
+    buffered. The call does not read from the pipe, and a blocking reader does not
+    wait. An event loop can then do all reads with `fill_buffer()`, which returns
+    how much it read:
+
+        my $bytes = $r->fill_buffer;
+        while (my ($type, $data) = $r->get_line_burst_or_data(no_read => 1)) {
+            ...
+        }
+        my $done = $r->eof(no_read => 1);
+
+    Do this after each `fill_buffer()`, even after one that returned 0, because at
+    EOF there can still be an unfinished line or a lost message.
+
+    **NOTES:**
+
+    1. A line ends at `\n`, `\r\n`, or a lone `\r`. If the buffer ends with
     `\r`, the reader waits for the next byte, in case it is `\n`. At EOF, any
     unfinished line is returned as a line.
-
-    Croaks with `"Not in mixed_data_mode"` on a plain pipe.
-
-    **Arguments:**
-
-    - peek\_line => $bool - Optional: When true, a non-blocking reader also returns a line that has not ended yet, such as a prompt, with the type `'peek'`. Later calls return the same line plus anything added since, until the line ends or the pipe reaches EOF. A blocking reader waits for the whole line instead. The default is off.
-    - no\_read => $bool - Optional: When true, returns only what is already buffered. The call does not read from the pipe, and a blocking reader does not wait. An event loop can then do all reads with `fill_buffer()`, which returns how much it read. Call this method after each `fill_buffer()`, even after one that returned 0, because at EOF it can still return an unfinished line or report a lost message. The default is off.
+    2. A non-blocking reader also returns an empty list, or `'peek'`, once it has read
+    `max_read()` bytes and still has nothing complete. The data read so far stays
+    buffered. The pipe may still hold data, so call again or wait with `select()`
+    instead of sleeping.
+    3. Croaks with `"Not in mixed_data_mode"` on a plain pipe.
 
 # COMPRESSION
 
