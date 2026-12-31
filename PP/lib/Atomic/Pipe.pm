@@ -798,7 +798,7 @@ sub DESTROY {
 sub pending_output {
     my $self = shift;
     my $buffer = $self->{+OUT_BUFFER} or return 0;
-    return @$buffer ? 1 : 0;
+    return @$buffer && !$self->{+HIT_EPIPE} ? 1 : 0;    # a disconnected pipe sends nothing
 }
 
 sub flush {
@@ -872,17 +872,21 @@ sub _write_burst {
     # the reader cannot use. A failed write returns undef, which compares as 0
     # here.
     #
+    # The same statement records a disconnected pipe, because a SIGPIPE handler
+    # can die. DESTROY would otherwise send the frame again and raise SIGPIPE
+    # once more.
+    #
     # Only $pid may send the frame. The same statement checks that, because a
     # handler can fork. In the child it writes to $NOT_OPEN, which fails.
     no warnings qw/uninitialized unopened closed/;
     my $wrote;
     if (IS_HURD) {
         # A named FIFO is not a socket, so it gets a plain write.
-        splice(@$queue, 0, ($wrote = send(($wh, $NOT_OPEN)[$$ != $pid], $data, MSG_DONTWAIT)) > 0);
-        splice(@$queue, 0, ($wrote = syswrite(($wh, $NOT_OPEN)[$$ != $pid], $data, $size)) > 0) if !defined($wrote) && $! == ENOTSOCK;
+        splice(@$queue, 0, ($wrote = send(($wh, $NOT_OPEN)[$$ != $pid], $data, MSG_DONTWAIT)) > 0), $self->{+HIT_EPIPE} |= (!defined($wrote)) & ($! == EPIPE);
+        splice(@$queue, 0, ($wrote = syswrite(($wh, $NOT_OPEN)[$$ != $pid], $data, $size)) > 0), $self->{+HIT_EPIPE} |= (!defined($wrote)) & ($! == EPIPE) if !defined($wrote) && $! == ENOTSOCK;
     }
     else {
-        splice(@$queue, 0, ($wrote = syswrite(($wh, $NOT_OPEN)[$$ != $pid], $data, $size)) > 0);
+        splice(@$queue, 0, ($wrote = syswrite(($wh, $NOT_OPEN)[$$ != $pid], $data, $size)) > 0), $self->{+HIT_EPIPE} |= (!defined($wrote)) & ($! == EPIPE);
     }
 
     return $wrote if $wrote == $size;
