@@ -1,5 +1,7 @@
 {{$NEXT}}
 
+0.005     2026-12-31 17:15:12-08:00 America/Los_Angeles
+
     - Messages are no longer lost or damaged when a signal handler reads through the same object that the main program is reading from.
     - A read or write no longer crashes or loses the message when a signal handler drops the last reference to the pipe object.
     - If a signal handler closes the pipe during a write, the write now dies. The rest of the message could go into the next file that the program opened.
