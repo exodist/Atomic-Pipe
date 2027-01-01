@@ -335,7 +335,7 @@ process and thread sends another message.
 
 When a signal handler returns, the interrupted read or write goes on.
 
-- A handler can write through the same object as the main program, and every message arrives whole. Do not write through a second object for the same pipe, such as a clone, because messages can be lost.
+- A handler can write through the same object as the main program, and every message arrives whole. Do not write through a second object for the same pipe, such as a clone, because messages can be lost. A message that a handler writes while `close()` runs can be lost if the writer is non-blocking.
 - Do not read through one object in both a handler and the main program, because messages can be lost or damaged. Set a flag in the handler instead, and read in the main program.
 - Do not use `die` in a handler to stop a read, for example with `alarm()`, because messages can be lost. Make the reader non-blocking instead, and wait with `can_read()` from [IO::Select](https://metacpan.org/pod/IO%3A%3ASelect) (see `rh()`). `can_read()` returns when a signal arrives, and you can give it a timeout.
 - Do not use `die` in a handler to stop a write. The message can be lost, or a later write or `flush()` can still send it, and you cannot tell which. If you then write it again, the reader can get it twice. Make the writer non-blocking instead (see `blocking()`), so that a write does not wait.
@@ -405,7 +405,7 @@ When a signal handler returns, the interrupted read or write goes on.
 
     Both croak if `$FIFO_PATH` is not a FIFO. To create a FIFO, call `mkfifo()`
     from [POSIX](https://metacpan.org/pod/POSIX). `write_fifo()` blocks until some process has the FIFO open for
-    reading.
+    reading. To limit the wait, use `alarm()` with a handler that dies.
 
 - $p = Atomic::Pipe->from\_fh($fh, %params)
 - $p = Atomic::Pipe->from\_fh($mode, $fh, %params)

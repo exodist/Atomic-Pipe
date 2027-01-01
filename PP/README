@@ -379,7 +379,9 @@ SIGNAL HANDLERS
 
       * A handler can write through the same object as the main program,
       and every message arrives whole. Do not write through a second object
-      for the same pipe, such as a clone, because messages can be lost.
+      for the same pipe, such as a clone, because messages can be lost. A
+      message that a handler writes while close() runs can be lost if the
+      writer is non-blocking.
 
       * Do not read through one object in both a handler and the main
       program, because messages can be lost or damaged. Set a flag in the
@@ -483,7 +485,8 @@ ATTRIBUTES AND METHODS
 
       Both croak if $FIFO_PATH is not a FIFO. To create a FIFO, call
       mkfifo() from POSIX. write_fifo() blocks until some process has the
-      FIFO open for reading.
+      FIFO open for reading. To limit the wait, use alarm() with a handler
+      that dies.
 
     $p = Atomic::Pipe->from_fh($fh, %params)
 

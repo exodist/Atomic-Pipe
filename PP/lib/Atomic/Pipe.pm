@@ -1635,7 +1635,7 @@ When a signal handler returns, the interrupted read or write goes on.
 
 =over 4
 
-=item * A handler can write through the same object as the main program, and every message arrives whole. Do not write through a second object for the same pipe, such as a clone, because messages can be lost.
+=item * A handler can write through the same object as the main program, and every message arrives whole. Do not write through a second object for the same pipe, such as a clone, because messages can be lost. A message that a handler writes while C<close()> runs can be lost if the writer is non-blocking.
 
 =item * Do not read through one object in both a handler and the main program, because messages can be lost or damaged. Set a flag in the handler instead, and read in the main program.
 
@@ -1732,7 +1732,7 @@ after all writers are gone.
 
 Both croak if C<$FIFO_PATH> is not a FIFO. To create a FIFO, call C<mkfifo()>
 from L<POSIX>. C<write_fifo()> blocks until some process has the FIFO open for
-reading.
+reading. To limit the wait, use C<alarm()> with a handler that dies.
 
 =item $p = Atomic::Pipe->from_fh($fh, %params)
 
