@@ -35,19 +35,18 @@ subtest same_mixed_bytes => sub {
         my ($method, @args) = @_;
         my ($r, $w) = Atomic::Pipe->pair(mixed_data_mode => 1);
         $w->write_blocking(0);
-        $r->rh->blocking(0);
+        $r->read_blocking(0);
 
         # Read as the writer goes, since a small pipe cannot hold a long
         # message.
-        my ($bytes, $buf) = ('', '');
         $w->$method(@args);
         while (1) {
-            $bytes .= $buf while sysread($r->rh, $buf, 65536);
+            1 while $r->fill_buffer;
             last unless $w->pending_output;
             $w->flush;
         }
         $w->close;
-        return $bytes;
+        return $r->{in_buffer};
     };
 
     for my $data ('', 'x', "caf\x{e9} \x{263A}", 'y' x 9000) {

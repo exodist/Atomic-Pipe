@@ -1216,7 +1216,7 @@ sub read_message {
 # sub above is compiled, so the pure-Perl versions stay reachable as
 # _pp_<name>. The XS code calls them for the rare cases.
 my $BACKEND = 'PP';
-unless (IS_WIN32 || $ENV{ATOMIC_PIPE_NO_XS}) {
+unless ($ENV{ATOMIC_PIPE_NO_XS}) {
     local ($@, $SIG{__DIE__});
     if (eval { require Atomic::Pipe::XS; 1 } && ($Atomic::Pipe::XS::ABI_VERSION // 0) == 3) {
         no strict 'refs';
@@ -1422,8 +1422,6 @@ In these cases Atomic::Pipe uses its pure-Perl code instead, without a
 warning:
 
 =over 4
-
-=item * The platform is Windows.
 
 =item * The C<ATOMIC_PIPE_NO_XS> environment variable was true when Atomic::Pipe was loaded.
 

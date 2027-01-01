@@ -32,8 +32,7 @@ C<fill_buffer()>, C<read_message()>, and C<get_line_burst_or_data()>. Nothing
 about the API or the bytes on the pipe changes.
 
 L<Atomic::Pipe/"XS ENHANCEMENTS"> lists the cases where Atomic::Pipe uses its
-pure-Perl code instead, such as on Windows. C<< read_message(debug => 1) >>
-always uses the pure-Perl code, and so does output that waits in the queue of a
+pure-Perl code instead. C<< read_message(debug => 1) >> always uses the pure-Perl code, and so does output that waits in the queue of a
 non-blocking writer.
 
 =head1 SYNOPSIS

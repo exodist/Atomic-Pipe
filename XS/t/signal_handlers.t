@@ -59,9 +59,13 @@ for my $mixed (0, 1) {
     my $setup = sub {
         my ($r, $w) = Handled::Pipe->pair(mixed_data_mode => $mixed);
         $r->blocking(0);
+
+        # Read as the writer goes, since a pipe holds only 512 bytes on Windows.
+        $w->blocking(0);
         $w->write_message($_) for @_;
-        sysread($r->rh, my $bytes, 65536);
-        return ($r, $w, $bytes);
+        $w->flush while $r->fill_buffer;
+        $w->blocking(1);
+        return ($r, $w, delete $r->{in_buffer});
     };
 
     subtest "$mode, the handler reads through the same object" => sub {
@@ -89,6 +93,8 @@ for my $mixed (0, 1) {
     };
 
     subtest "$mode, the handler reads between any two statements" => sub {
+        skip_all "A pipe is too small for two parts of a message" if $^O eq 'MSWin32';
+
         my $big = 'x' x Atomic::Pipe->PIPE_BUF;    # two parts
         my (undef, undef, $bytes) = $setup->($big, 'hello');
 
@@ -148,15 +154,17 @@ subtest 'the handler closes the pipe during a write' => sub {
             POSIX::dup2(fileno($file), $fd);
         };
 
-        $setup->();
-        local $SIG{USR1} = $close;
-        my $signal = blocked_signal(SIGUSR1);
-        my $err    = dies { $w->$method((sigprocmask(SIG_UNBLOCK, $signal), $data)[1]) };
-        like($err, qr/^Cannot call write on a /, "$method dies after a signal handler closed the pipe");
-        POSIX::close($fd);
+        unless ($^O eq 'MSWin32') {    # no SIGUSR1
+            $setup->();
+            local $SIG{USR1} = $close;
+            my $signal = blocked_signal(SIGUSR1);
+            my $err    = dies { $w->$method((sigprocmask(SIG_UNBLOCK, $signal), $data)[1]) };
+            like($err, qr/^Cannot call write on a /, "$method dies after a signal handler closed the pipe");
+            POSIX::close($fd);
+        }
 
         $setup->();
-        $err = dies { $w->$method(Handled::Text->new($close)) };
+        my $err = dies { $w->$method(Handled::Text->new($close)) };
         like($err, qr/^Cannot call write on a /, "$method dies after an object's string overloading closed the pipe");
         POSIX::close($fd);
 
@@ -165,6 +173,8 @@ subtest 'the handler closes the pipe during a write' => sub {
 };
 
 subtest 'the handler forks during a write, and the child writes' => sub {
+    skip_all "Windows has no SIGUSR1" if $^O eq 'MSWin32';
+
     my ($r, $w) = Atomic::Pipe->pair;
     my $child;
 

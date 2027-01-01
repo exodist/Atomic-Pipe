@@ -1,5 +1,7 @@
 {{$NEXT}}
 
+    - Support Windows, with Atomic::Pipe 0.039 or newer.
+
 0.005     2026-12-31 17:15:12-08:00 America/Los_Angeles
 
     - Messages are no longer lost or damaged when a signal handler reads through the same object that the main program is reading from.
