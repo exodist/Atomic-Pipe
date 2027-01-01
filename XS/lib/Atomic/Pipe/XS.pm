@@ -2,7 +2,7 @@ package Atomic::Pipe::XS;
 use strict;
 use warnings;
 
-our $VERSION = '0.006';
+our $VERSION = '0.007';
 
 # Atomic::Pipe only uses this backend when the numbers match. Bump it when the
 # methods or object fields the two share change.
