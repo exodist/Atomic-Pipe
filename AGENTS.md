@@ -114,6 +114,10 @@ To release both:
 Releasing only one dist skips the other's steps. An XS release still needs
 step 2 when PP has moved on since the pin was last set.
 
+When `ABI_VERSION` changes, set the `Atomic::Pipe::XS` recommendation in
+`PP/dist.ini` to the first XS version that has the new one, and release both
+dists together.
+
 ---
 
 ## Related repositories
