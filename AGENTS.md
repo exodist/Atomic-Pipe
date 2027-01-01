@@ -91,8 +91,8 @@ cd PP && ATOMIC_PIPE_NO_XS=1 ~/projects/Agents/bin/agent-test-lock -- prove --ti
 a broken build cannot pass by quietly testing the pure-Perl code.
 Set `ATOMIC_PIPE_NO_XS=1` to force the pure-Perl code with XS on `@INC`.
 
-The suite takes about 12 seconds at `-j16`. `t/stress.t` and
-`t/stress_fifo.t` are the slowest files, at about 8 and 12 seconds.
+The suite takes about 5 seconds at `-j16`. `t/signal_writes.t` is the
+slowest file, at about 3 seconds.
 
 ---
 
@@ -113,6 +113,10 @@ To release both:
 
 Releasing only one dist skips the other's steps. An XS release still needs
 step 2 when PP has moved on since the pin was last set.
+
+When `ABI_VERSION` changes, set the `Atomic::Pipe::XS` recommendation in
+`PP/dist.ini` to the first XS version that has the new one, and release both
+dists together.
 
 ---
 
@@ -156,9 +160,10 @@ step 2 when PP has moved on since the pin was last set.
   some of it (see Related repositories).
 - The XS backend (`XS/XS.xs`) reads and writes the same hash fields as the
   pure-Perl code and calls back into it for anything off the hot path
-  (`fill_buffer()`, `throw_invalid()`, `_get_tid()`, `_assemble()` for parts
-  that break a message, and the saved `_pp_*` methods for debug reads and for
-  reporting lost messages). Changing any of those names or fields means
+  (`flush()`, `throw_invalid()`, `_get_tid()`, `_assemble()` for parts that
+  break a message, and the saved `_pp_*` methods for debug reads, for failed
+  reads, for reporting lost messages, and for writes while earlier output
+  waits). Changing any of those names or fields means
   bumping `$Atomic::Pipe::XS::ABI_VERSION` and the number Atomic::Pipe checks
   for, together.
 - Tests that hook pure-Perl internals (`_write_burst()` and the like) do not
