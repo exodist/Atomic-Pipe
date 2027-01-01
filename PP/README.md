@@ -160,7 +160,6 @@ not.
 In these cases Atomic::Pipe uses its pure-Perl code instead, without a
 warning:
 
-- The platform is Windows.
 - The `ATOMIC_PIPE_NO_XS` environment variable was true when Atomic::Pipe was loaded.
 - Atomic::Pipe::XS fails to load, or its version does not fit this version of Atomic::Pipe. To fix that, install the latest version of both.
 

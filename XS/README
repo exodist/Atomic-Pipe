@@ -12,9 +12,9 @@ DESCRIPTION
     pipe changes.
 
     "XS ENHANCEMENTS" in Atomic::Pipe lists the cases where Atomic::Pipe
-    uses its pure-Perl code instead, such as on Windows. read_message(debug
-    => 1) always uses the pure-Perl code, and so does output that waits in
-    the queue of a non-blocking writer.
+    uses its pure-Perl code instead. read_message(debug => 1) always uses
+    the pure-Perl code, and so does output that waits in the queue of a
+    non-blocking writer.
 
 SYNOPSIS
 

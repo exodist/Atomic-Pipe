@@ -5,9 +5,11 @@
 
 #include <errno.h>
 #include <limits.h>
-#include <poll.h>
 #include <string.h>
+#ifndef WIN32
+#include <poll.h>
 #include <unistd.h>
+#endif
 
 #ifdef __GNU__
 #include <sys/socket.h>
@@ -239,6 +241,11 @@ static bool write_frame(pTHX_ HV *self, int fd, const char *frame, STRLEN size) 
     if (wrote == (ssize_t)size) return TRUE;
     if (wrote == 0) return FALSE;
     error = errno;
+#ifdef WIN32
+    /* What Windows reports for a full pipe, and for one without a reader. */
+    if (error == ENOSPC) error = EAGAIN;
+    if (error == EINVAL) error = EPIPE;
+#endif
     if (wrote < 0 && (error == EAGAIN || error == EWOULDBLOCK || error == EINTR)) return FALSE;
 
     /* The write failed for good, so no later one may send anything. After a
@@ -306,14 +313,34 @@ static SV *in_buffer(pTHX_ HV *self) {
     return buf;
 }
 
+/* Wait until the descriptor has something to read, or only look if the reader
+ * does not block. Returns 0 if there is nothing, and -1 with errno set for an
+ * error. */
+static int wait_readable(int fd, bool blocking) {
+#ifdef WIN32
+    /* Windows cannot wait for a pipe, so a blocking reader waits in the read
+     * itself. Looking fails once every writer has closed the pipe. The read then
+     * reports EOF without waiting. */
+    DWORD avail = 0;
+    if (blocking) return 1;
+    if (!PeekNamedPipe((HANDLE)win32_get_osfhandle(fd), NULL, 0, NULL, &avail, NULL)) return 1;
+    return avail > 0;
+#else
+    struct pollfd pfd;
+    pfd.fd     = fd;
+    pfd.events = POLLIN;
+    return poll(&pfd, 1, blocking ? -1 : 0);
+#endif
+}
+
 /* One read into the input buffer, as the pure-Perl fill_buffer() does it.
  * Returns the number of bytes, or -1 if that code has to report an error.
- * poll() does the waiting, because other handles can share the blocking mode of
- * this one. */
+ * wait_readable() does the waiting, because other handles can share the
+ * blocking mode of this one. */
 static IV read_pipe(pTHX_ HV *self) {
-    SV *blocking = fetch(aTHX_ self, "read_blocking");
-    int timeout  = !blocking || SvTRUE(blocking) ? -1 : 0;
-    IV size      = fetch_iv(aTHX_ self, "read_size");
+    SV *setting   = fetch(aTHX_ self, "read_blocking");
+    bool blocking = !setting || SvTRUE(setting);
+    IV size       = fetch_iv(aTHX_ self, "read_size");
 
     if (size < 0 || fetch(aTHX_ self, "invalid_state")) return -1;
     if (!size) size = 65536;    /* the default of read_size() */
@@ -321,7 +348,7 @@ static IV read_pipe(pTHX_ HV *self) {
     for (;;) {
         SV *rh, *buf;
         IO *io;
-        struct pollfd pfd;
+        int fd;
         ssize_t got;
 
         /* A signal handler can close this pipe or read from it, so look up the
@@ -331,16 +358,15 @@ static IV read_pipe(pTHX_ HV *self) {
         if (!rh) return -1;
         if (truthy(aTHX_ self, "eof")) return 0;
 
-        io         = sv_2io(rh);
-        pfd.fd     = PerlIO_fileno(IoIFP(io));
-        pfd.events = POLLIN;
-        if (pfd.fd < 0) return -1;    /* poll() would ignore it */
+        io = sv_2io(rh);
+        fd = PerlIO_fileno(IoIFP(io));
+        if (fd < 0) return -1;    /* poll() would ignore it */
 
-        got = poll(&pfd, 1, timeout);
+        got = wait_readable(fd, blocking);
         if (got == 0) return 0;
         if (got > 0) {
             buf = in_buffer(aTHX_ self);
-            got = read(pfd.fd, SvGROW(buf, SvCUR(buf) + size + 1) + SvCUR(buf), size);
+            got = read(fd, SvGROW(buf, SvCUR(buf) + size + 1) + SvCUR(buf), size);
             if (got > 0) {
                 SvCUR_set(buf, SvCUR(buf) + got);
                 *SvEND(buf) = '\0';

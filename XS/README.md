@@ -11,8 +11,7 @@ versions of its busiest methods: `write_message()`, `write_burst()`,
 about the API or the bytes on the pipe changes.
 
 ["XS ENHANCEMENTS" in Atomic::Pipe](https://metacpan.org/pod/Atomic%3A%3APipe#XS-ENHANCEMENTS) lists the cases where Atomic::Pipe uses its
-pure-Perl code instead, such as on Windows. `read_message(debug => 1)`
-always uses the pure-Perl code, and so does output that waits in the queue of a
+pure-Perl code instead. `read_message(debug => 1)` always uses the pure-Perl code, and so does output that waits in the queue of a
 non-blocking writer.
 
 # SYNOPSIS
