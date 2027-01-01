@@ -107,6 +107,9 @@ use constant MESSAGE_HEAD  => 22;    # FRAME_START, type, header, check
 # The default pipe size on Linux. Larger reads were slower when measured.
 use constant DEFAULT_READ_SIZE => 65_536;
 
+# The same as on Linux.
+use constant WIN32_PIPE_SIZE => 65_536;
+
 # Four times 32 KiB, the largest PIPE_BUF of any known platform.
 use constant DEFAULT_MAX_READ => 131_072;
 
@@ -339,17 +342,41 @@ sub _new_from_params {
     return $self;
 }
 
+my $create_pipe;
+sub _make_pipe {
+    my ($rh, $wh);
+
+    if (IS_WIN32) {
+        # A pipe from perl's pipe() holds only 512 bytes on Windows, so the
+        # writer and the reader would wait for each other all the time.
+        $create_pipe //= Win32::API->new("kernel32", 'CreatePipe', 'PPNN', 'N')
+            || die "Can't load CreatePipe from kernel32.dll";
+
+        my ($rhandle, $whandle) = (pack('J', 0)) x 2;
+        $create_pipe->Call($rhandle, $whandle, 0, WIN32_PIPE_SIZE) or croak "Could not create pipe: $^E";
+
+        # open() with a mode and a descriptor takes over the descriptor.
+        my $rfd = Win32API::File::OsFHandleOpenFd(unpack('J', $rhandle), Fcntl::O_RDONLY());
+        my $wfd = Win32API::File::OsFHandleOpenFd(unpack('J', $whandle), Fcntl::O_WRONLY());
+        open($rh, '<&=', $rfd + 0) && open($wh, '>&=', $wfd + 0) or croak "Could not create pipe: $!";
+    }
+    else {
+        pipe($rh, $wh) or croak "Could not create pipe: $!";
+    }
+
+    binmode($wh);
+    binmode($rh);
+
+    return ($rh, $wh);
+}
+
 sub new {
     my $class = shift;
     my (%params) = @_;
 
     $class->_check_params(\%params);
 
-    my ($rh, $wh);
-    pipe($rh, $wh) or croak "Could not create pipe: $!";
-
-    binmode($wh);
-    binmode($rh);
+    my ($rh, $wh) = _make_pipe();
 
     return $class->_new_from_params(\%params, RH() => $rh, WH() => $wh);
 }
@@ -360,11 +387,7 @@ sub pair {
 
     $class->_check_params(\%params);
 
-    my ($rh, $wh);
-    pipe($rh, $wh) or croak "Could not create pipe: $!";
-
-    binmode($wh);
-    binmode($rh);
+    my ($rh, $wh) = _make_pipe();
 
     my $r = $class->_new_from_params({%params}, RH() => $rh);
     my $w = $class->_new_from_params({%params}, WH() => $wh);

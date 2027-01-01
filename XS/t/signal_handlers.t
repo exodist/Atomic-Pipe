@@ -59,13 +59,9 @@ for my $mixed (0, 1) {
     my $setup = sub {
         my ($r, $w) = Handled::Pipe->pair(mixed_data_mode => $mixed);
         $r->blocking(0);
-
-        # Read as the writer goes, since a pipe holds only 512 bytes on Windows.
-        $w->blocking(0);
         $w->write_message($_) for @_;
-        $w->flush while $r->fill_buffer;
-        $w->blocking(1);
-        return ($r, $w, delete $r->{in_buffer});
+        sysread($r->rh, my $bytes, 65536) if @_;    # on Windows, it waits if the pipe is empty
+        return ($r, $w, $bytes);
     };
 
     subtest "$mode, the handler reads through the same object" => sub {
@@ -93,8 +89,6 @@ for my $mixed (0, 1) {
     };
 
     subtest "$mode, the handler reads between any two statements" => sub {
-        skip_all "A pipe is too small for two parts of a message" if $^O eq 'MSWin32';
-
         my $big = 'x' x Atomic::Pipe->PIPE_BUF;    # two parts
         my (undef, undef, $bytes) = $setup->($big, 'hello');
 

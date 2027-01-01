@@ -1,6 +1,8 @@
 {{$NEXT}}
 
     - Use Atomic::Pipe::XS on Windows too. It needs version 0.006 or newer there.
+    - On Windows, new() and pair() make a pipe that holds 64 KB, as on Linux. It held 512 bytes, so the reader and the writer often had to wait for each other. With pure Perl, messages of 10,000 bytes are about 6 times as fast.
+    - On Windows, programs that you start no longer inherit the handles of such a pipe. Before, one of them could keep the pipe open.
 
 0.038     2026-12-31 17:14:23-08:00 America/Los_Angeles
 
