@@ -2,7 +2,7 @@ package Atomic::Pipe;
 use strict;
 use warnings;
 
-our $VERSION = '0.039';
+our $VERSION = '0.040';
 
 use IO::Handle();
 use Fcntl();
